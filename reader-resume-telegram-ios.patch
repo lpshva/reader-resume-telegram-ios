@@ -1,0 +1,2799 @@
+diff --git a/Telegram/Telegram-iOS/en.lproj/Localizable.strings b/Telegram/Telegram-iOS/en.lproj/Localizable.strings
+index ca179ac6..da03fba2 100644
+--- a/Telegram/Telegram-iOS/en.lproj/Localizable.strings
++++ b/Telegram/Telegram-iOS/en.lproj/Localizable.strings
+@@ -17776,3 +17776,10 @@ Error: %8$@";
+ "Wallet.Staking.ErrorNothingStaked" = "You have no staked Grams.";
+ "Wallet.Staking.ErrorUnreachable" = "Couldn't reach the staking pool. Please try again.";
+ "Wallet.Staking.ErrorInsufficientFunds" = "You need at least %@ in your wallet for this operation. Most of the fee comes back.";
++
++"Chat.ReadingPlace.Title" = "Bookmark · %@";
++"Chat.ReadingPlace.Text" = "Opened where you stopped";
++"Chat.ReadingPlace.EditedTitle" = "This post was edited";
++"Chat.ReadingPlace.EditedText" = "Opened near where you stopped";
++"Chat.ReadingPlace.StartOver" = "Start Over";
++"Chat.ReadingPlace.Return" = "Continue Reading";
+diff --git a/submodules/ReaderResume/BUILD b/submodules/ReaderResume/BUILD
+new file mode 100644
+index 00000000..697b2c97
+--- /dev/null
++++ b/submodules/ReaderResume/BUILD
+@@ -0,0 +1,29 @@
++load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library", "swift_test")
++
++swift_library(
++    name = "ReaderResume",
++    module_name = "ReaderResume",
++    srcs = glob([
++        "Sources/**/*.swift",
++    ]),
++    copts = [
++        "-warnings-as-errors",
++    ],
++    visibility = [
++        "//visibility:public",
++    ],
++)
++
++# Host (macOS) test: the module needs nothing but Foundation.
++swift_test(
++    name = "ReaderResumeTests",
++    srcs = [
++        "Tests/ReaderResumeTests.swift",
++    ],
++    copts = [
++        "-warnings-as-errors",
++    ],
++    deps = [
++        ":ReaderResume",
++    ],
++)
+diff --git a/submodules/ReaderResume/Package.swift b/submodules/ReaderResume/Package.swift
+new file mode 100644
+index 00000000..e8c0a312
+--- /dev/null
++++ b/submodules/ReaderResume/Package.swift
+@@ -0,0 +1,14 @@
++// swift-tools-version: 5.9
++import PackageDescription
++
++let package = Package(
++    name: "ReaderResume",
++    platforms: [.iOS(.v13), .macOS(.v12)],
++    products: [
++        .library(name: "ReaderResume", targets: ["ReaderResume"]),
++    ],
++    targets: [
++        .target(name: "ReaderResume", path: "Sources"),
++        .testTarget(name: "ReaderResumeTests", dependencies: ["ReaderResume"], path: "Tests"),
++    ]
++)
+diff --git a/submodules/ReaderResume/Sources/ReaderResume.swift b/submodules/ReaderResume/Sources/ReaderResume.swift
+new file mode 100644
+index 00000000..6020f3f1
+--- /dev/null
++++ b/submodules/ReaderResume/Sources/ReaderResume.swift
+@@ -0,0 +1,315 @@
++import Foundation
++
++/// Where reading stopped inside one long post: a paragraph, named by its text, so that it is found again after the post
++/// is edited, and by its offset, which picks the right one among equal paragraphs. Offsets are UTF-16.
++public struct ReaderResumePlace: Equatable {
++    /// How much of a paragraph's beginning names it.
++    public static let maxParagraphLength = 120
++
++    public var messageId: Int32
++    public var paragraph: String
++    public var offset: Int
++    public var textLength: Int
++    public var date: Int32
++    /// The post was the one on screen when the chat was left: the chat opens at this place.
++    public var opensHere: Bool
++
++    public init(messageId: Int32, paragraph: String, offset: Int, textLength: Int, date: Int32, opensHere: Bool) {
++        self.messageId = messageId
++        self.paragraph = paragraph
++        self.offset = offset
++        self.textLength = textLength
++        self.date = date
++        self.opensHere = opensHere
++    }
++
++    public init(messageId: Int32, text: String, paragraphRange: NSRange, date: Int32, opensHere: Bool) {
++        let string = text as NSString
++        var range = paragraphRange
++        if range.length > ReaderResumePlace.maxParagraphLength {
++            range = string.rangeOfComposedCharacterSequences(for: NSRange(location: range.location, length: ReaderResumePlace.maxParagraphLength))
++        }
++        self.init(messageId: messageId, paragraph: string.substring(with: range), offset: range.location, textLength: string.length, date: date, opensHere: opensHere)
++    }
++
++    /// The share of the post above the place, 0 to 1.
++    public var progress: Double {
++        if self.textLength <= 0 {
++            return 0.0
++        }
++        return min(1.0, max(0.0, Double(self.offset) / Double(self.textLength)))
++    }
++}
++
++public enum ReaderResumeText {
++    /// A paragraph longer than this is read in parts, so that a post without line breaks has places in it too.
++    public static let maxWholeParagraphLength = 600
++    /// The least a part takes; it goes on to the end of its sentence, or of a word when the sentence does not end.
++    static let partLength = 300
++
++    /// The post's paragraphs: its lines that are not blank, the very long ones in parts.
++    public static func paragraphRanges(in text: String) -> [NSRange] {
++        let string = text as NSString
++        var result: [NSRange] = []
++        string.enumerateSubstrings(in: NSRange(location: 0, length: string.length), options: [.byParagraphs], using: { substring, range, _, _ in
++            if let substring, !substring.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
++                if range.length > self.maxWholeParagraphLength {
++                    result.append(contentsOf: self.parts(of: range, in: string))
++                } else {
++                    result.append(range)
++                }
++            }
++        })
++        return result
++    }
++
++    private static func parts(of range: NSRange, in string: NSString) -> [NSRange] {
++        var starts: [Int] = [range.location]
++        let end = NSMaxRange(range)
++        func add(_ options: NSString.EnumerationOptions, within range: NSRange, minLength: Int) {
++            string.enumerateSubstrings(in: range, options: options.union(.substringNotRequired), using: { _, found, _, _ in
++                if let last = starts.last, found.location - last >= minLength, end - found.location >= self.partLength / 2 {
++                    starts.append(found.location)
++                }
++            })
++        }
++        string.enumerateSubstrings(in: range, options: [.bySentences, .substringNotRequired], using: { _, sentence, _, _ in
++            add([.byWords], within: NSRange(location: starts[starts.count - 1], length: sentence.location - starts[starts.count - 1]), minLength: self.maxWholeParagraphLength)
++            if sentence.location - starts[starts.count - 1] >= self.partLength, end - sentence.location >= self.partLength / 2 {
++                starts.append(sentence.location)
++            }
++        })
++        add([.byWords], within: NSRange(location: starts[starts.count - 1], length: end - starts[starts.count - 1]), minLength: self.maxWholeParagraphLength)
++        return starts.enumerated().map { index, start in
++            let next = index + 1 < starts.count ? starts[index + 1] : end
++            return NSRange(location: start, length: next - start)
++        }
++    }
++
++    /// The place's paragraph in the post's current text: the occurrence nearest to where it was. Nil when it is gone.
++    public static func locate(_ place: ReaderResumePlace, in text: String) -> NSRange? {
++        if place.paragraph.isEmpty {
++            return nil
++        }
++        let string = text as NSString
++        var result: NSRange?
++        var searchStart = 0
++        while searchStart < string.length {
++            let found = string.range(of: place.paragraph, options: [.literal], range: NSRange(location: searchStart, length: string.length - searchStart))
++            if found.location == NSNotFound {
++                break
++            }
++            if let current = result, abs(current.location - place.offset) <= abs(found.location - place.offset) {
++                break
++            }
++            result = found
++            searchStart = found.location + 1
++        }
++        return result
++    }
++
++    public struct Resolution: Equatable {
++        public let range: NSRange
++        /// False when the place's paragraph is gone and `range` is the one that now stands about where it was.
++        public let isExact: Bool
++    }
++
++    /// Where the place is in the post's current text. Nil only for a text without paragraphs.
++    public static func resolve(_ place: ReaderResumePlace, in text: String) -> Resolution? {
++        if let range = self.locate(place, in: text) {
++            return Resolution(range: range, isExact: true)
++        }
++        let paragraphs = self.paragraphRanges(in: text)
++        let target = Int(place.progress * Double((text as NSString).length))
++        guard let range = paragraphs.last(where: { $0.location <= target }) ?? paragraphs.first else {
++            return nil
++        }
++        return Resolution(range: range, isExact: false)
++    }
++}
++
++/// What a scroll by hand shows of a long post.
++public enum ReaderResumeObservation: Equatable {
++    /// The post's beginning is still on screen (or the reading line has not reached the post): nothing to come back to.
++    case beginning
++    /// The paragraph at the reading line, by its offset in the post's text.
++    case reading(offset: Int)
++    /// The post's last line is on screen.
++    case end
++}
++
++public enum ReaderResumeChange: Equatable {
++    case keep
++    case move
++    /// The scroll turned out to be a skip: the place goes back to where it was before it.
++    case restore
++    case finish
++    case clear
++}
++
++/// How the place follows one visit to a chat. Positions are in the post, in heights of the visible area: `position` is
++/// where the reading line is, `placeEnd` where the place's paragraph ends.
++public struct ReaderResumeSession {
++    /// A post is long when its text is this many times taller than the visible area.
++    public static let minHeightFactor: Double = 1.5
++    /// The paragraph at this share of the visible area, from its top, is the one being read, and lands there on return.
++    public static let readingLine: Double = 0.3
++    /// One scroll, from a touch to the next one, that goes further down the post than this skips it, not reads it.
++    public static let skipDistance: Double = 1.5
++    /// One scroll that comes to the post's end skips to it when it is longer than this: up to a screen, no line is missed.
++    public static let endDistance: Double = 1.0
++    /// Away from the place, reading on for this long moves the place there.
++    public static let resumeDistance: Double = 1.0
++
++    public struct Place: Equatable {
++        public let offset: Int
++        public let end: Double
++
++        public init(offset: Int, end: Double) {
++            self.offset = offset
++            self.end = end
++        }
++    }
++
++    private struct Scroll {
++        let start: Double
++        let hadPlace: Bool
++        var isSkip = false
++    }
++
++    /// The posts read to their end during this visit.
++    private var finishedMessageIds = Set<Int32>()
++    /// The scroll going on, for each post it has shown.
++    private var scrolls: [Int32: Scroll] = [:]
++    /// The posts on screen past their place, not by reading, and the furthest position they were left at.
++    private var awayPositions: [Int32: Double] = [:]
++
++    public init() {
++    }
++
++    /// A finger has touched the list.
++    public mutating func beginScroll() {
++        self.scrolls.removeAll()
++    }
++
++    public mutating func change(messageId: Int32, place: Place?, position: Double, observation: ReaderResumeObservation) -> ReaderResumeChange {
++        let isFirst = self.scrolls[messageId] == nil
++        var scroll = self.scrolls[messageId] ?? Scroll(start: position, hadPlace: place != nil)
++        defer {
++            self.scrolls[messageId] = scroll
++        }
++
++        guard let place else {
++            // Nothing to lose yet.
++            switch observation {
++            case .beginning:
++                return .keep
++            case .reading:
++                return .move
++            case .end:
++                self.finishedMessageIds.insert(messageId)
++                return .keep
++            }
++        }
++        if self.finishedMessageIds.contains(messageId) {
++            // Back up from the end: the place is wherever reading goes on, not the furthest one.
++            switch observation {
++            case .beginning:
++                return .clear
++            case let .reading(offset):
++                return offset != place.offset ? .move : .keep
++            case .end:
++                return .finish
++            }
++        }
++
++        let readDistance = observation == .end ? ReaderResumeSession.endDistance : ReaderResumeSession.skipDistance
++        if scroll.hadPlace, scroll.isSkip || position - scroll.start > readDistance {
++            let isFirstSkip = !scroll.isSkip
++            scroll.isSkip = true
++            self.awayPositions[messageId] = max(self.awayPositions[messageId] ?? position, position)
++            return isFirstSkip ? .restore : .keep
++        }
++        if position <= place.end {
++            self.awayPositions[messageId] = nil
++        } else if let awayPosition = self.awayPositions[messageId] {
++            if position - awayPosition < ReaderResumeSession.resumeDistance {
++                return .keep
++            }
++            self.awayPositions[messageId] = nil
++        } else if isFirst, position - place.end > ReaderResumeSession.readingLine {
++            // The place is above the screen, and no reading has led from it to here.
++            self.awayPositions[messageId] = position
++            return .keep
++        }
++
++        switch observation {
++        case .beginning:
++            return .keep
++        case let .reading(offset):
++            return offset > place.offset ? .move : .keep
++        case .end:
++            self.finishedMessageIds.insert(messageId)
++            return .finish
++        }
++    }
++}
++
++/// A chat's places, the latest first.
++public struct ReaderResumeState: Equatable {
++    public static let maxPlaceCount = 20
++
++    public private(set) var places: [ReaderResumePlace]
++
++    public init(places: [ReaderResumePlace] = []) {
++        self.places = Array(places.prefix(ReaderResumeState.maxPlaceCount))
++    }
++
++    public func place(messageId: Int32) -> ReaderResumePlace? {
++        return self.places.first(where: { $0.messageId == messageId })
++    }
++
++    /// The place the chat opens at.
++    public var openingPlace: ReaderResumePlace? {
++        return self.places.first(where: { $0.opensHere })
++    }
++
++    public mutating func set(_ place: ReaderResumePlace) {
++        self.places.removeAll(where: { $0.messageId == place.messageId })
++        self.places.insert(place, at: 0)
++        if self.places.count > ReaderResumeState.maxPlaceCount {
++            self.places.removeLast(self.places.count - ReaderResumeState.maxPlaceCount)
++        }
++    }
++
++    public mutating func remove(messageId: Int32) {
++        self.places.removeAll(where: { $0.messageId == messageId })
++    }
++
++    /// The chat is left with this post on screen (nil: none of the long ones).
++    public mutating func setOpening(messageId: Int32?) {
++        for i in 0 ..< self.places.count {
++            self.places[i].opensHere = self.places[i].messageId == messageId
++        }
++    }
++}
++
++/// A line of a post's text on screen.
++public struct ReaderResumeLine: Equatable {
++    public var minY: Double
++    public var maxY: Double
++    
++    public init(minY: Double, maxY: Double) {
++        self.minY = minY
++        self.maxY = maxY
++    }
++    
++    /// How much higher a post opens so that `edge`, the bottom of the panel shown over the text, does not cut a line in
++    /// two: less than a line, and never past `limit`, the top of the paragraph the post opens at.
++    public static func shift(clearing edge: Double, lines: [ReaderResumeLine], limit: Double) -> Double {
++        guard let line = lines.last(where: { $0.minY < edge && $0.maxY > edge }), line.maxY <= limit else {
++            return 0.0
++        }
++        return line.maxY - edge
++    }
++}
+diff --git a/submodules/ReaderResume/Tests/ReaderResumeTests.swift b/submodules/ReaderResume/Tests/ReaderResumeTests.swift
+new file mode 100644
+index 00000000..00fe1a76
+--- /dev/null
++++ b/submodules/ReaderResume/Tests/ReaderResumeTests.swift
+@@ -0,0 +1,290 @@
++import Foundation
++import XCTest
++import ReaderResume
++
++final class ReaderResumeTests: XCTestCase {
++    private let text = "Title\n\nFirst paragraph.\n\n   \nSecond paragraph, longer.\nThird."
++
++    private func place(_ index: Int, id: Int32 = 1, in text: String? = nil, opensHere: Bool = false) -> ReaderResumePlace {
++        let text = text ?? self.text
++        return ReaderResumePlace(messageId: id, text: text, paragraphRange: ReaderResumeText.paragraphRanges(in: text)[index], date: 100, opensHere: opensHere)
++    }
++
++    func testParagraphsSkipBlankLines() {
++        let string = self.text as NSString
++        XCTAssertEqual(ReaderResumeText.paragraphRanges(in: self.text).map { string.substring(with: $0) }, ["Title", "First paragraph.", "Second paragraph, longer.", "Third."])
++        XCTAssertEqual(ReaderResumeText.paragraphRanges(in: ""), [])
++        XCTAssertEqual(ReaderResumeText.paragraphRanges(in: "\n\n  \n"), [])
++    }
++
++    func testPlaceIsFoundInTheSameText() {
++        for index in 0 ..< 4 {
++            let place = self.place(index)
++            XCTAssertEqual(ReaderResumeText.locate(place, in: self.text)?.location, ReaderResumeText.paragraphRanges(in: self.text)[index].location)
++        }
++    }
++
++    func testPlaceIsFoundAfterTextIsAddedAbove() {
++        let place = self.place(2)
++        let edited = "A new line with an update.\n\n" + self.text
++        XCTAssertEqual((edited as NSString).substring(with: ReaderResumeText.locate(place, in: edited)!), "Second paragraph, longer.")
++    }
++
++    func testPlaceIsLostWhenItsParagraphIsRewritten() {
++        let place = self.place(2)
++        XCTAssertNil(ReaderResumeText.locate(place, in: self.text.replacingOccurrences(of: "Second paragraph, longer.", with: "Something else.")))
++        XCTAssertNil(ReaderResumeText.locate(place, in: ""))
++    }
++
++    func testLostPlaceResolvesToTheParagraphAboutWhereItWas() {
++        let place = self.place(2)
++        XCTAssertEqual(ReaderResumeText.resolve(place, in: self.text)?.isExact, true)
++        let edited = "Title\n\nAnother beginning.\n\nA rewritten middle, longer.\nThird."
++        let resolution = ReaderResumeText.resolve(place, in: edited)!
++        XCTAssertFalse(resolution.isExact)
++        XCTAssertEqual((edited as NSString).substring(with: resolution.range), "A rewritten middle, longer.")
++        XCTAssertNil(ReaderResumeText.resolve(place, in: ""))
++    }
++
++    func testEqualParagraphsResolveToTheNearest() {
++        let repeated = "Same\n\nOne\n\nSame\n\nTwo\n\nSame"
++        for index in [0, 2, 4] {
++            XCTAssertEqual(ReaderResumeText.locate(self.place(index, in: repeated), in: repeated)?.location, ReaderResumeText.paragraphRanges(in: repeated)[index].location)
++        }
++    }
++
++    func testLongParagraphIsNamedByItsBeginningWithoutSplittingACharacter() {
++        let long = String(repeating: "a", count: ReaderResumePlace.maxParagraphLength - 1) + "👩‍👩‍👧 tail"
++        let place = self.place(0, in: long)
++        XCTAssertTrue(place.paragraph.hasSuffix("👩‍👩‍👧"))
++        XCTAssertEqual(ReaderResumeText.locate(place, in: long)?.location, 0)
++    }
++
++    func testProgress() {
++        XCTAssertEqual(ReaderResumePlace(messageId: 1, paragraph: "a", offset: 50, textLength: 200, date: 0, opensHere: false).progress, 0.25)
++        XCTAssertEqual(ReaderResumePlace(messageId: 1, paragraph: "a", offset: 5, textLength: 0, date: 0, opensHere: false).progress, 0.0)
++        XCTAssertEqual(ReaderResumePlace(messageId: 1, paragraph: "a", offset: 500, textLength: 200, date: 0, opensHere: false).progress, 1.0)
++    }
++
++    /// A post of 40 paragraphs, 0.25 of a screen each, whose offsets are their numbers. The end is on screen from 9.3 on:
++    /// the reading line is 0.3 below the screen's top.
++    private struct Reader {
++        var session = ReaderResumeSession()
++        var place: Int?
++        var before: Int?
++        var changes: [ReaderResumeChange] = []
++
++        init(place: Int? = nil) {
++            self.place = place
++        }
++
++        /// One scroll by hand, in steps of a tenth of a screen.
++        mutating func scroll(from: Double, to: Double) {
++            self.session.beginScroll()
++            self.before = self.place
++            let count = max(1, Int((abs(to - from) / 0.1).rounded()))
++            for i in 1 ... count {
++                self.observe(from + (to - from) * Double(i) / Double(count))
++            }
++        }
++
++        mutating func observe(_ position: Double) {
++            let paragraph = min(39, max(0, Int(position / 0.25 + 0.001)))
++            let observation: ReaderResumeObservation = position >= 9.3 ? .end : (paragraph == 0 ? .beginning : .reading(offset: paragraph))
++            let change = self.session.change(messageId: 1, place: self.place.map { ReaderResumeSession.Place(offset: $0, end: Double($0 + 1) * 0.25) }, position: position, observation: observation)
++            switch change {
++            case .keep:
++                return
++            case .move:
++                self.place = paragraph
++            case .restore:
++                self.place = self.before
++            case .finish, .clear:
++                self.place = nil
++            }
++            self.changes.append(change)
++        }
++    }
++
++    func testPlaceIsTheFurthestRead() {
++        var reader = Reader()
++        reader.scroll(from: 0.0, to: 0.2)
++        XCTAssertNil(reader.place)
++        reader.scroll(from: 0.2, to: 1.1)
++        XCTAssertEqual(reader.place, 4)
++        reader.scroll(from: 1.1, to: 2.3)
++        XCTAssertEqual(reader.place, 9)
++        reader.scroll(from: 2.3, to: 0.0)
++        XCTAssertEqual(reader.place, 9)
++        reader.scroll(from: 0.0, to: 1.4)
++        reader.scroll(from: 1.4, to: 2.6)
++        XCTAssertEqual(reader.place, 10)
++    }
++
++    func testReadingToTheEndFinishesThePost() {
++        var reader = Reader(place: 32)
++        reader.scroll(from: 8.0, to: 8.9)
++        XCTAssertEqual(reader.place, 35)
++        // The last screen, and on to the posts below.
++        reader.scroll(from: 8.9, to: 13.0)
++        XCTAssertNil(reader.place)
++        XCTAssertEqual(reader.changes.last, .finish)
++        XCTAssertFalse(reader.changes.contains(.restore))
++    }
++
++    func testTheEndSeenFromTheNextPostKeepsThePlace() {
++        // The newest post was jumped to: a slight drag either way there, with this post's end on screen.
++        var reader = Reader(place: 12)
++        reader.scroll(from: 10.2, to: 10.3)
++        reader.scroll(from: 10.3, to: 9.9)
++        // Up into the last paragraphs and back down.
++        reader.scroll(from: 9.9, to: 8.8)
++        reader.scroll(from: 8.8, to: 10.0)
++        XCTAssertEqual(reader.place, 12)
++        // The last one was longer than a screen: a restore of the same place.
++        XCTAssertEqual(reader.changes, [.restore])
++    }
++
++    func testAFlingToTheEndKeepsThePlace() {
++        var reader = Reader(place: 12)
++        reader.scroll(from: 3.0, to: 11.0)
++        XCTAssertEqual(reader.place, 12)
++        XCTAssertEqual(reader.changes.last, .restore)
++        reader.scroll(from: 11.0, to: 11.2)
++        XCTAssertEqual(reader.place, 12)
++    }
++
++    func testAFlickToTheEndFromFurtherUpKeepsThePlace() {
++        // More than a screen, though less than a skip in the middle of the post: lines before the end were not shown.
++        for end in [9.35, 9.8] {
++            var reader = Reader(place: 32)
++            reader.scroll(from: 8.1, to: end)
++            XCTAssertEqual(reader.place, 32)
++            XCTAssertEqual(reader.changes.last, .restore)
++        }
++        // The same way in two scrolls is reading.
++        var reader = Reader(place: 32)
++        reader.scroll(from: 8.1, to: 8.7)
++        reader.scroll(from: 8.7, to: 9.35)
++        XCTAssertNil(reader.place)
++        XCTAssertEqual(reader.changes.last, .finish)
++    }
++
++    func testReadingByAlmostAScreenFinishesThePost() {
++        // Wherever the last scroll begins, one of up to a screen misses nothing.
++        for step in [0.6, 0.75, 0.8, 0.9, 0.95] {
++            for start in [0.0, 0.1, 0.2, 0.3, 0.4, 0.5] {
++                var reader = Reader()
++                var position = start
++                while position < 9.3 {
++                    reader.scroll(from: position, to: position + step)
++                    position += step
++                }
++                XCTAssertNil(reader.place, "step \(step), start \(start)")
++                XCTAssertEqual(reader.changes.last, .finish, "step \(step), start \(start)")
++                XCTAssertFalse(reader.changes.contains(.restore), "step \(step), start \(start)")
++            }
++        }
++    }
++
++    func testAfterASkipThePlaceMovesOnceReadingGoesOn() {
++        var reader = Reader(place: 4)
++        reader.scroll(from: 1.0, to: 5.0)
++        XCTAssertEqual(reader.place, 4)
++        reader.scroll(from: 5.0, to: 5.6)
++        XCTAssertEqual(reader.place, 4)
++        reader.scroll(from: 5.6, to: 6.3)
++        XCTAssertEqual(reader.place, 25)
++    }
++
++    func testAfterASkipReadingGoesOnFromThePlace() {
++        var reader = Reader(place: 4)
++        reader.scroll(from: 1.0, to: 5.0)
++        // Returned to the place by the button.
++        reader.scroll(from: 1.0, to: 1.6)
++        XCTAssertEqual(reader.place, 6)
++    }
++
++    func testAPostNotReadYetHasNoPlaceToLose() {
++        var reader = Reader()
++        reader.scroll(from: 0.0, to: 5.0)
++        XCTAssertEqual(reader.place, 20)
++    }
++
++    func testBackUpFromTheEndThePlaceFollowsReading() {
++        var reader = Reader(place: 36)
++        reader.scroll(from: 9.0, to: 9.4)
++        XCTAssertNil(reader.place)
++        reader.scroll(from: 9.4, to: 8.0)
++        XCTAssertEqual(reader.place, 32)
++        reader.scroll(from: 8.0, to: 4.0)
++        XCTAssertEqual(reader.place, 16)
++        // Another post is not affected.
++        XCTAssertEqual(reader.session.change(messageId: 2, place: ReaderResumeSession.Place(offset: 5, end: 1.5), position: 1.0, observation: .reading(offset: 4)), .keep)
++        reader.scroll(from: 4.0, to: 0.0)
++        XCTAssertNil(reader.place)
++        XCTAssertEqual(reader.changes.last, .clear)
++    }
++
++    func testALongParagraphHasPlacesInside() {
++        let sentence = "The sea was on the left and the road went on. "
++        let paragraph = String(repeating: sentence, count: 60)
++        let text = "Title\n\n" + paragraph + "\nThe end."
++        let string = text as NSString
++        let ranges = ReaderResumeText.paragraphRanges(in: text)
++        XCTAssertGreaterThan(ranges.count, 6)
++        for range in ranges.dropFirst().dropLast() {
++            XCTAssertTrue(string.substring(with: range).hasPrefix("The sea"))
++            XCTAssertLessThanOrEqual(range.length, ReaderResumeText.maxWholeParagraphLength)
++        }
++        // The parts follow one another without gaps.
++        for (range, next) in zip(ranges.dropFirst().dropLast(), ranges.dropFirst(2).dropLast()) {
++            XCTAssertEqual(NSMaxRange(range), next.location)
++        }
++        // Equal parts are told apart by where they are.
++        XCTAssertEqual(ReaderResumeText.locate(self.place(4, in: text), in: text)?.location, ranges[4].location)
++    }
++
++    func testALongParagraphWithoutSentencesIsReadInParts() {
++        let ranges = ReaderResumeText.paragraphRanges(in: String(repeating: "word ", count: 500))
++        XCTAssertGreaterThan(ranges.count, 2)
++        XCTAssertEqual(ranges.first?.location, 0)
++        XCTAssertEqual(ranges.map(\.length).reduce(0, +), 2500)
++        XCTAssertTrue(ranges.allSatisfy { $0.location % 5 == 0 })
++        // One word has no place inside.
++        XCTAssertEqual(ReaderResumeText.paragraphRanges(in: String(repeating: "a", count: 2000)).count, 1)
++    }
++
++    func testStateKeepsOnePlacePerPostAndALimitedNumber() {
++        var state = ReaderResumeState()
++        for id in 0 ..< Int32(ReaderResumeState.maxPlaceCount + 5) {
++            state.set(self.place(1, id: id))
++        }
++        XCTAssertEqual(state.places.count, ReaderResumeState.maxPlaceCount)
++        XCTAssertNil(state.place(messageId: 0))
++        state.set(self.place(2, id: 10))
++        XCTAssertEqual(state.places.count, ReaderResumeState.maxPlaceCount)
++        XCTAssertEqual(state.places.first, self.place(2, id: 10))
++        state.remove(messageId: 10)
++        XCTAssertNil(state.place(messageId: 10))
++    }
++
++    func testOnlyThePostLeftOnScreenOpensTheChat() {
++        var state = ReaderResumeState(places: [self.place(1, id: 1), self.place(2, id: 2, opensHere: true)])
++        XCTAssertEqual(state.openingPlace?.messageId, 2)
++        state.setOpening(messageId: 1)
++        XCTAssertEqual(state.openingPlace?.messageId, 1)
++        state.setOpening(messageId: nil)
++        XCTAssertNil(state.openingPlace)
++    }
++    
++    func testThePanelDoesNotCutALine() {
++        let lines = [ReaderResumeLine(minY: 0.0, maxY: 20.0), ReaderResumeLine(minY: 20.0, maxY: 40.0), ReaderResumeLine(minY: 60.0, maxY: 80.0)]
++        XCTAssertEqual(ReaderResumeLine.shift(clearing: 25.0, lines: lines, limit: 60.0), 15.0)
++        // Between two lines, and in a gap between paragraphs.
++        XCTAssertEqual(ReaderResumeLine.shift(clearing: 20.0, lines: lines, limit: 60.0), 0.0)
++        XCTAssertEqual(ReaderResumeLine.shift(clearing: 50.0, lines: lines, limit: 60.0), 0.0)
++        // The paragraph the post opens at stays below the panel.
++        XCTAssertEqual(ReaderResumeLine.shift(clearing: 70.0, lines: lines, limit: 60.0), 0.0)
++    }
++}
+diff --git a/submodules/TelegramCore/Sources/Account/Account.swift b/submodules/TelegramCore/Sources/Account/Account.swift
+index c3f81b5f..9e91e534 100644
+--- a/submodules/TelegramCore/Sources/Account/Account.swift
++++ b/submodules/TelegramCore/Sources/Account/Account.swift
+@@ -1315,6 +1315,10 @@ public class Account {
+     
+     private let networkStateValue = Promise<AccountNetworkState>(.waitingForNetwork)
+     public var networkState: Signal<AccountNetworkState, NoError> {
++        if OfflineDemo.isEnabled {
++            // The offline demo has no server to connect to; its title does not say "Connecting…" forever.
++            return .single(.online(proxy: nil))
++        }
+         return self.networkStateValue.get()
+     }
+     
+diff --git a/submodules/TelegramCore/Sources/Network/Network.swift b/submodules/TelegramCore/Sources/Network/Network.swift
+index 1072269c..6a2f0d14 100644
+--- a/submodules/TelegramCore/Sources/Network/Network.swift
++++ b/submodules/TelegramCore/Sources/Network/Network.swift
+@@ -657,8 +657,15 @@ func initializedNetwork(accountId: AccountRecordId, arguments: NetworkInitializa
+                 ]
+             }
+             
+-            for (id, ips) in seedAddressList {
+-                context.setSeedAddressSetForDatacenterWithId(id, seedAddressSet: MTDatacenterAddressSet(addressList: ips.map { MTDatacenterAddress(ip: $0, port: 443, preferForMedia: false, restrictToTcp: false, cdn: false, preferForProxy: false, secret: nil) }))
++            if OfflineDemo.isEnabled {
++                // The offline demo never reaches a server: every datacenter is a closed port on this device.
++                for (id, _) in seedAddressList {
++                    context.setSeedAddressSetForDatacenterWithId(id, seedAddressSet: MTDatacenterAddressSet(addressList: [MTDatacenterAddress(ip: OfflineDemo.unreachableAddress, port: UInt16(OfflineDemo.unreachablePort), preferForMedia: false, restrictToTcp: true, cdn: false, preferForProxy: false, secret: nil)]))
++                }
++            } else {
++                for (id, ips) in seedAddressList {
++                    context.setSeedAddressSetForDatacenterWithId(id, seedAddressSet: MTDatacenterAddressSet(addressList: ips.map { MTDatacenterAddress(ip: $0, port: 443, preferForMedia: false, restrictToTcp: false, cdn: false, preferForProxy: false, secret: nil) }))
++                }
+             }
+             
+             context.keychain = keychain
+@@ -688,7 +695,7 @@ func initializedNetwork(accountId: AccountRecordId, arguments: NetworkInitializa
+             }
+             #endif
+             
+-            if !supplementary {
++            if !supplementary && !OfflineDemo.isEnabled {
+                 context.setDiscoverBackupAddressListSignal(MTBackupAddressSignals.fetchBackupIps(testingEnvironment, currentContext: context, additionalSource: wrappedAdditionalSource, phoneNumber: phoneNumber, mainDatacenterId: datacenterId))
+                 let externalRequestVerificationStream = arguments.externalRequestVerificationStream
+                 context.setExternalRequestVerification({ nonce in
+@@ -732,6 +739,10 @@ func initializedNetwork(accountId: AccountRecordId, arguments: NetworkInitializa
+             #endif*/
+             
+             var rustDisabledReason = networkEngineRustDisabledReason(appConfiguration: appConfiguration, engineState: networkEngine.state, appVersion: arguments.appVersion, timestamp: Int32(Date().timeIntervalSince1970))
++            if OfflineDemo.isEnabled {
++                // One engine, whose addresses are the ones set above.
++                rustDisabledReason = "offline demo"
++            }
+             #if os(macOS)
+             if rustDisabledReason == nil {
+                 rustDisabledReason = networkLivenessDisabledReason()
+diff --git a/submodules/TelegramCore/Sources/OfflineDemo/OfflineDemo.swift b/submodules/TelegramCore/Sources/OfflineDemo/OfflineDemo.swift
+new file mode 100644
+index 00000000..16435146
+--- /dev/null
++++ b/submodules/TelegramCore/Sources/OfflineDemo/OfflineDemo.swift
+@@ -0,0 +1,315 @@
++import Foundation
++import Postbox
++import SwiftSignalKit
++
++/// An offline demo account, for recording a feature without a Telegram account: the app is launched with
++/// `launchArgument` (simulator and debug use only). Its data lives in a separate folder that is wiped at every
++/// launch, the account is seeded locally with fictional people, groups and folders, and the network is pointed at
++/// a closed local port, so nothing is ever sent to or received from Telegram's servers, and no server can sign the
++/// account out. Incoming messages are scripted: `deliverIncoming` stores a message and hands it to the app as the state
++/// manager hands over a received one.
++public enum OfflineDemo {
++    public static let launchArgument = "--reader-resume-demo"
++    public static let isEnabled: Bool = CommandLine.arguments.contains(OfflineDemo.launchArgument)
++    /// Keeps the data of the previous launch, to check what survives a restart.
++    public static let keepsData: Bool = CommandLine.arguments.contains("--offline-demo-keep-data")
++
++    /// Where the demo's network connects: a closed port on this device.
++    static let unreachableAddress = "127.0.0.1"
++    static let unreachablePort: Int32 = 9
++
++    private static let notificationMessagesPipe = ValuePipe<[([Message], PeerGroupId, Bool, MessageHistoryThreadData?)]>()
++
++    /// Scripted messages, in the shape of `AccountStateManager.notificationMessages`.
++    public static var notificationMessages: Signal<[([Message], PeerGroupId, Bool, MessageHistoryThreadData?)], NoError> {
++        return self.notificationMessagesPipe.signal()
++    }
++
++    public struct Person {
++        public let id: Int64
++        public let firstName: String
++        public let lastName: String?
++        public let isOnline: Bool
++
++        public init(id: Int64, firstName: String, lastName: String?, isOnline: Bool = false) {
++            self.id = id
++            self.firstName = firstName
++            self.lastName = lastName
++            self.isOnline = isOnline
++        }
++
++        public var peerId: EnginePeer.Id {
++            return EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(self.id))
++        }
++    }
++
++    public struct Group {
++        public let id: Int64
++        public let title: String
++        public let memberCount: Int
++
++        public init(id: Int64, title: String, memberCount: Int) {
++            self.id = id
++            self.title = title
++            self.memberCount = memberCount
++        }
++
++        public var peerId: EnginePeer.Id {
++            return EnginePeer.Id(namespace: Namespaces.Peer.CloudGroup, id: EnginePeer.Id.Id._internalFromInt64Value(self.id))
++        }
++    }
++
++    /// A broadcast channel the demo account reads.
++    public struct Channel {
++        public let id: Int64
++        public let title: String
++        public let memberCount: Int32
++
++        public init(id: Int64, title: String, memberCount: Int32) {
++            self.id = id
++            self.title = title
++            self.memberCount = memberCount
++        }
++
++        public var peerId: EnginePeer.Id {
++            return EnginePeer.Id(namespace: Namespaces.Peer.CloudChannel, id: EnginePeer.Id.Id._internalFromInt64Value(self.id))
++        }
++    }
++
++    public struct SeedMessage {
++        public let authorId: EnginePeer.Id
++        public let text: String
++        /// Seconds before the demo's start time.
++        public let secondsAgo: Int32
++        public let isIncoming: Bool
++        public let entities: [MessageTextEntity]
++        /// A channel post's view count.
++        public let views: Int?
++
++        public init(authorId: EnginePeer.Id, text: String, secondsAgo: Int32, isIncoming: Bool = true, entities: [MessageTextEntity] = [], views: Int? = nil) {
++            self.authorId = authorId
++            self.text = text
++            self.secondsAgo = secondsAgo
++            self.isIncoming = isIncoming
++            self.entities = entities
++            self.views = views
++        }
++
++        var attributes: [MessageAttribute] {
++            return OfflineDemo.attributes(entities: self.entities, views: self.views)
++        }
++    }
++
++    private static func attributes(entities: [MessageTextEntity], views: Int?) -> [MessageAttribute] {
++        var result: [MessageAttribute] = []
++        if !entities.isEmpty {
++            result.append(TextEntitiesMessageAttribute(entities: entities))
++        }
++        if let views {
++            result.append(ViewCountMessageAttribute(count: views))
++        }
++        return result
++    }
++
++    public struct SeedChat {
++        public let peerId: EnginePeer.Id
++        public let messages: [SeedMessage]
++        /// How many of the newest incoming messages are unread.
++        public let unreadCount: Int32
++
++        public init(peerId: EnginePeer.Id, messages: [SeedMessage], unreadCount: Int32) {
++            self.peerId = peerId
++            self.messages = messages
++            self.unreadCount = unreadCount
++        }
++    }
++
++    public struct SeedFolder {
++        public let id: Int32
++        public let title: String
++        public let peerIds: [EnginePeer.Id]
++
++        public init(id: Int32, title: String, peerIds: [EnginePeer.Id]) {
++            self.id = id
++            self.title = title
++            self.peerIds = peerIds
++        }
++    }
++
++    public struct Seed {
++        public let me: Person
++        public let people: [Person]
++        public let contacts: [EnginePeer.Id]
++        public let groups: [Group]
++        public let channels: [Channel]
++        public let chats: [SeedChat]
++        public let folders: [SeedFolder]
++        public let startDate: Date
++
++        public init(me: Person, people: [Person], contacts: [EnginePeer.Id], groups: [Group], channels: [Channel] = [], chats: [SeedChat], folders: [SeedFolder], startDate: Date) {
++            self.me = me
++            self.people = people
++            self.contacts = contacts
++            self.groups = groups
++            self.channels = channels
++            self.chats = chats
++            self.folders = folders
++            self.startDate = startDate
++        }
++    }
++
++    // With an access hash, a message sent to them waits for the server (`confirmOutgoing`) rather than failing at once.
++    private static func user(_ person: Person) -> TelegramUser {
++        return TelegramUser(id: person.peerId, accessHash: .personal(1), firstName: person.firstName, lastName: person.lastName, username: nil, phone: nil, photo: [], botInfo: nil, restrictionInfo: nil, flags: [], emojiStatus: nil, usernames: [], storiesHidden: nil, nameColor: nil, backgroundEmojiId: nil, profileColor: nil, profileBackgroundEmojiId: nil, subscriberCount: nil, verificationIconFileId: nil)
++    }
++
++    private static func group(_ group: Group, creationDate: Int32) -> TelegramGroup {
++        return TelegramGroup(id: group.peerId, title: group.title, photo: [], participantCount: group.memberCount, role: .member, membership: .Member, flags: [], defaultBannedRights: nil, migrationReference: nil, creationDate: creationDate, version: 0)
++    }
++
++    private static func channel(_ channel: Channel, creationDate: Int32) -> TelegramChannel {
++        return TelegramChannel(id: channel.peerId, accessHash: .personal(1), title: channel.title, username: nil, photo: [], creationDate: creationDate, version: 0, participationStatus: .member, info: .broadcast(TelegramChannelBroadcastInfo(flags: [])), flags: [], restrictionInfo: nil, adminRights: nil, bannedRights: nil, defaultBannedRights: nil, usernames: [], storiesHidden: nil, nameColor: nil, backgroundEmojiId: nil, profileColor: nil, profileBackgroundEmojiId: nil, emojiStatus: nil, approximateBoostLevel: nil, subscriptionUntilDate: nil, verificationIconFileId: nil, sendPaidMessageStars: nil, linkedMonoforumId: nil)
++    }
++
++    /// Makes the unauthorized account an authorized demo account holding `seed`, then switches the app to it.
++    public static func seedAccount(accountManager: AccountManager<TelegramAccountManagerTypes>, account: UnauthorizedAccount, seed: Seed) -> Signal<Never, NoError> {
++        let startTimestamp = Int32(seed.startDate.timeIntervalSince1970)
++        return account.postbox.transaction { transaction -> Void in
++            if let hole = account.postbox.seedConfiguration.initializeChatListWithHole.topLevel {
++                transaction.replaceChatListHole(groupId: .root, index: hole.index, hole: nil)
++            }
++            if let hole = account.postbox.seedConfiguration.initializeChatListWithHole.groups {
++                transaction.replaceChatListHole(groupId: Namespaces.PeerGroup.archive, index: hole.index, hole: nil)
++            }
++
++            var peers: [Peer] = [self.user(seed.me)]
++            peers.append(contentsOf: seed.people.map { self.user($0) })
++            peers.append(contentsOf: seed.groups.map { self.group($0, creationDate: startTimestamp - 86400 * 200) })
++            peers.append(contentsOf: seed.channels.map { self.channel($0, creationDate: startTimestamp - 86400 * 400) })
++            transaction.updatePeersInternal(peers, update: { _, updated in updated })
++            transaction.replaceContactPeerIds(Set(seed.contacts))
++            var presences: [PeerId: PeerPresence] = [:]
++            for person in seed.people {
++                presences[person.peerId] = TelegramUserPresence(status: person.isOnline ? .present(until: Int32.max - 1) : .recently(isHidden: false), lastActivity: 0)
++            }
++            transaction.updatePeerPresencesInternal(presences: presences, merge: { _, updated in updated })
++
++            // What a chat waits for before it shows its messages: a user's full info, as if the server had sent it.
++            transaction.updatePeerCachedData(peerIds: Set(seed.people.map { $0.peerId }), update: { _, current in
++                return ((current as? CachedUserData) ?? CachedUserData()).withUpdatedBusinessIntro(nil).withUpdatedPeerStatusSettings(PeerStatusSettings())
++            })
++            for channel in seed.channels {
++                transaction.updatePeerCachedData(peerIds: Set([channel.peerId]), update: { _, current in
++                    return ((current as? CachedChannelData) ?? CachedChannelData()).withUpdatedParticipantsSummary(CachedChannelParticipantsSummary(memberCount: channel.memberCount, adminCount: nil, bannedCount: nil, kickedCount: nil)).withUpdatedPeerStatusSettings(PeerStatusSettings()).withUpdatedLinkedDiscussionPeerId(.known(nil))
++                })
++            }
++
++            for chat in seed.chats {
++                transaction.updatePeerChatListInclusion(chat.peerId, inclusion: .ifHasMessagesOrOneOf(groupId: .root, pinningIndex: nil, minTimestamp: nil))
++                var storeMessages: [StoreMessage] = []
++                for (index, message) in chat.messages.enumerated() {
++                    storeMessages.append(StoreMessage(id: MessageId(peerId: chat.peerId, namespace: Namespaces.Message.Cloud, id: Int32(index + 1)), customStableId: nil, globallyUniqueId: nil, groupingKey: nil, threadId: nil, timestamp: startTimestamp - message.secondsAgo, flags: message.isIncoming ? [.Incoming] : [], tags: [], globalTags: [], localTags: [], forwardInfo: nil, authorId: message.isIncoming ? message.authorId : seed.me.peerId, text: message.text, attributes: message.attributes, media: []))
++                }
++                let _ = transaction.addMessages(storeMessages, location: .InOrder)
++                // The whole history is here: no hole left for a server to fill, or an open chat would wait for it.
++                transaction.removeHole(peerId: chat.peerId, threadId: nil, namespace: Namespaces.Message.Cloud, space: .everywhere, range: 1 ... (Int32.max - 1))
++                let maxId = Int32(chat.messages.count)
++                transaction.resetIncomingReadStates([chat.peerId: [Namespaces.Message.Cloud: .idBased(maxIncomingReadId: max(0, maxId - chat.unreadCount), maxOutgoingReadId: maxId, maxKnownId: maxId, count: chat.unreadCount, markedUnread: false)]])
++            }
++
++            let filters: [ChatListFilter] = seed.folders.map { folder in
++                return .filter(id: folder.id, title: ChatFolderTitle(text: folder.title, entities: [], enableAnimations: false), emoticon: nil, data: ChatListFilterData(isShared: false, hasSharedLinks: false, categories: [], excludeMuted: false, excludeRead: false, excludeArchived: false, includePeers: ChatListFilterIncludePeers(peers: folder.peerIds, pinnedPeers: []), excludePeers: [], color: nil))
++            }
++            // Stored as already in step with the server, so nothing waits to be uploaded.
++            transaction.updatePreferencesEntry(key: PreferencesKeys.chatListFilters, { entry in
++                var state = entry?.get(ChatListFiltersState.self) ?? ChatListFiltersState.default
++                state.filters = filters
++                state.remoteFilters = filters
++                state.normalize()
++                return PreferencesEntry(state)
++            })
++
++            transaction.setState(AuthorizedAccountState(isTestingEnvironment: account.testingEnvironment, masterDatacenterId: account.masterDatacenterId, peerId: seed.me.peerId, state: nil, invalidatedChannels: []))
++        }
++        |> mapToSignal { _ -> Signal<Void, NoError> in
++            return accountManager.transaction { transaction -> Void in
++                switchToAuthorizedAccount(transaction: transaction, account: account, isSupportUser: false)
++            }
++        }
++        |> ignoreValues
++    }
++
++    /// Stores a message from `authorId` in `chatId` as received now, and hands it to the app as a received message, with
++    /// the chat's own notification decision (`messagesForNotification`).
++    public static func deliverIncoming(account: Account, chatId: EnginePeer.Id, authorId: EnginePeer.Id, text: String, date: Date, views: Int? = nil, notifies: Bool = true) -> Signal<Never, NoError> {
++        let pipe = self.notificationMessagesPipe
++        return account.postbox.transaction { transaction -> ([Message], PeerGroupId, Bool, MessageHistoryThreadData?)? in
++            let nextId = (transaction.getTopPeerMessageId(peerId: chatId, namespace: Namespaces.Message.Cloud)?.id ?? 0) + 1
++            let id = MessageId(peerId: chatId, namespace: Namespaces.Message.Cloud, id: nextId)
++            let _ = transaction.addMessages([StoreMessage(id: id, customStableId: nil, globallyUniqueId: nil, groupingKey: nil, threadId: nil, timestamp: Int32(date.timeIntervalSince1970), flags: [.Incoming], tags: [], globalTags: [], localTags: [], forwardInfo: nil, authorId: authorId, text: text, attributes: self.attributes(entities: [], views: views), media: [])], location: .UpperHistoryBlock)
++            if !notifies {
++                return nil
++            }
++            let result = messagesForNotification(transaction: transaction, id: id, alwaysReturnMessage: false)
++            if result.messages.isEmpty {
++                return nil
++            }
++            return (result.messages, .root, result.notify, result.threadData)
++        }
++        |> deliverOnMainQueue
++        |> mapToSignal { item -> Signal<Never, NoError> in
++            if let item {
++                pipe.putNext([item])
++            }
++            return .complete()
++        }
++    }
++
++    /// Replaces a message's text, as an edit received from the server does.
++    public static func editMessage(account: Account, id: EngineMessage.Id, text: String, entities: [MessageTextEntity], date: Date) -> Signal<Never, NoError> {
++        return account.postbox.transaction { transaction -> Void in
++            transaction.updateMessage(id, update: { currentMessage in
++                var attributes = currentMessage.attributes.filter { !($0 is TextEntitiesMessageAttribute) && !($0 is EditedMessageAttribute) }
++                attributes.append(contentsOf: self.attributes(entities: entities, views: nil))
++                attributes.append(EditedMessageAttribute(date: Int32(date.timeIntervalSince1970), isHidden: false))
++                return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: currentMessage.tags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: nil, authorId: currentMessage.author?.id, text: text, attributes: attributes, media: currentMessage.media))
++            })
++        }
++        |> ignoreValues
++    }
++
++    /// Stands in for the server's answer to the messages sent in `chatId`: gives each one waiting to be sent its cloud id,
++    /// as a sent message has (one check mark).
++    public static func confirmOutgoing(account: Account, chatId: EnginePeer.Id) -> Signal<Never, NoError> {
++        return account.postbox.transaction { transaction -> Void in
++            var pending: [Message] = []
++            transaction.withAllMessages(peerId: chatId, namespace: Namespaces.Message.Local, { message in
++                if message.flags.contains(.Unsent) {
++                    pending.append(message)
++                }
++                return true
++            })
++            for message in pending.sorted(by: { $0.index < $1.index }) {
++                let nextId = (transaction.getTopPeerMessageId(peerId: chatId, namespace: Namespaces.Message.Cloud)?.id ?? 0) + 1
++                transaction.updateMessage(message.id, update: { currentMessage in
++                    var flags = StoreMessageFlags(currentMessage.flags)
++                    flags.remove(.Unsent)
++                    flags.remove(.Sending)
++                    flags.remove(.Failed)
++                    return .update(StoreMessage(id: MessageId(peerId: chatId, namespace: Namespaces.Message.Cloud, id: nextId), customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: flags, tags: currentMessage.tags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: nil, authorId: currentMessage.author?.id, text: currentMessage.text, attributes: currentMessage.attributes, media: currentMessage.media))
++                })
++            }
++        }
++        |> ignoreValues
++    }
++
++    /// Marks everything sent in `chatId` as read by the other side (two check marks).
++    public static func markOutgoingRead(account: Account, chatId: EnginePeer.Id) -> Signal<Never, NoError> {
++        return account.postbox.transaction { transaction -> Void in
++            if let topId = transaction.getTopPeerMessageId(peerId: chatId, namespace: Namespaces.Message.Cloud) {
++                transaction.applyOutgoingReadMaxId(topId)
++            }
++        }
++        |> ignoreValues
++    }
++}
+diff --git a/submodules/TelegramUI/BUILD b/submodules/TelegramUI/BUILD
+index ed6f4402..00ee65c6 100644
+--- a/submodules/TelegramUI/BUILD
++++ b/submodules/TelegramUI/BUILD
+@@ -594,6 +594,8 @@ swift_library(
+         "//submodules/TelegramUI/Components/TranslateHeaderPanelComponent",
+         "//submodules/TelegramUI/Components/AdPanelHeaderPanelComponent",
+         "//submodules/TelegramUI/Components/MessageFeeHeaderPanelComponent",
++        "//submodules/TelegramUI/Components/ReadingPlaceHeaderPanelComponent",
++        "//submodules/ReaderResume",
+         "//submodules/TelegramUI/Components/MessageWidget/MessageWidget",
+         "//submodules/TelegramUI/Components/Chat/ChatMessageWidgetBubbleContentNode",
+         "//submodules/TelegramUI/Components/LegacyChatHeaderPanelComponent",
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift b/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
+index 6013f525..ba99151e 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
+@@ -7858,6 +7858,25 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
+         }
+     }
+     
++    /// The message's text and its paragraphs, in this node's coordinates; nil when it is lower than `minHeight`.
++    public func readingText(minHeight: CGFloat) -> ChatMessageReadingText? {
++        for contentNode in self.contentNodes {
++            if let contentNode = contentNode as? ChatMessageTextBubbleContentNode, let text = contentNode.readingText(minHeight: minHeight) {
++                let origin = self.mainContextSourceNode.convertFromContent(CGRect(), in: contentNode.view, to: self.view).origin
++                return text.offsetBy(dx: origin.x, dy: origin.y)
++            }
++        }
++        return nil
++    }
++    
++    public func updateReadingPlace(transition: ContainedViewLayoutTransition, isFinished: Bool) {
++        for contentNode in self.contentNodes {
++            if let contentNode = contentNode as? ChatMessageTextBubbleContentNode {
++                contentNode.updateReadingPlace(transition: transition, isFinished: isFinished)
++            }
++        }
++    }
++    
+     override public func updateHighlightedState(animated: Bool) {
+         super.updateHighlightedState(animated: animated)
+         
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageTextBubbleContentNode/BUILD b/submodules/TelegramUI/Components/Chat/ChatMessageTextBubbleContentNode/BUILD
+index 8e91b8ac..5a8dcfe7 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatMessageTextBubbleContentNode/BUILD
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageTextBubbleContentNode/BUILD
+@@ -16,6 +16,7 @@ swift_library(
+         "//submodules/Display",
+         "//submodules/TelegramCore",
+         "//submodules/TextFormat",
++        "//submodules/ReaderResume",
+         "//submodules/UrlEscaping",
+         "//submodules/TelegramUniversalVideoContent",
+         "//submodules/TextSelectionNode",
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageTextBubbleContentNode/Sources/ChatMessageReadingPlace.swift b/submodules/TelegramUI/Components/Chat/ChatMessageTextBubbleContentNode/Sources/ChatMessageReadingPlace.swift
+new file mode 100644
+index 00000000..900b5a2b
+--- /dev/null
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageTextBubbleContentNode/Sources/ChatMessageReadingPlace.swift
+@@ -0,0 +1,91 @@
++import Foundation
++import UIKit
++import Display
++import TelegramCore
++import ReaderResume
++
++/// A message's displayed text with the vertical positions of its paragraphs.
++public struct ChatMessageReadingText {
++    public struct Paragraph {
++        /// UTF-16 range in the text.
++        public var range: NSRange
++        /// The middle of the first line.
++        public var firstLineY: CGFloat
++        public var minY: CGFloat
++        public var maxY: CGFloat
++    }
++    
++    public var messageId: EngineMessage.Id
++    public var string: String
++    public var frame: CGRect
++    public var paragraphs: [Paragraph]
++    /// Every line of the paragraphs, top to bottom.
++    public var lines: [ReaderResumeLine]
++    
++    public func offsetBy(dx: CGFloat, dy: CGFloat) -> ChatMessageReadingText {
++        var result = self
++        result.frame = self.frame.offsetBy(dx: dx, dy: dy)
++        for i in 0 ..< result.paragraphs.count {
++            result.paragraphs[i].firstLineY += dy
++            result.paragraphs[i].minY += dy
++            result.paragraphs[i].maxY += dy
++        }
++        result.lines = self.lines.map { ReaderResumeLine(minY: $0.minY + Double(dy), maxY: $0.maxY + Double(dy)) }
++        return result
++    }
++}
++
++/// How far a long post has been read: a thin strip along the bubble's left edge, filled down to an upright oval.
++/// The view's origin is the bubble's edge; the oval is centered on the strip, so it stands out over that edge a little.
++final class ChatMessageReadingPlaceView: UIView {
++    static let stripWidth: CGFloat = 3.0
++    private static let markSize = CGSize(width: 8.0, height: 34.0 / 3.0)
++    /// The part of the mark above the middle of the paragraph's first line.
++    private static let markAscent: CGFloat = 4.0
++    /// A text laid out closer to the edge (the text's own frame starts 2 points before its letters) has no room for it.
++    static let minimumTextX: CGFloat = 8.0
++    
++    private let track = SimpleLayer()
++    private let fill = SimpleLayer()
++    private let mark = SimpleLayer()
++    
++    override init(frame: CGRect) {
++        super.init(frame: frame)
++        
++        self.isUserInteractionEnabled = false
++        self.track.cornerRadius = ChatMessageReadingPlaceView.stripWidth * 0.5
++        self.fill.cornerRadius = ChatMessageReadingPlaceView.stripWidth * 0.5
++        self.mark.cornerRadius = ChatMessageReadingPlaceView.markSize.width * 0.5
++        self.layer.addSublayer(self.track)
++        self.layer.addSublayer(self.fill)
++        self.layer.addSublayer(self.mark)
++    }
++    
++    required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++    
++    /// `position` is the middle of the paragraph's first line. The strip takes the view's whole height. While a post is
++    /// scrolled fast, a move starts before the last one ends: it goes on from where the mark is seen.
++    func update(position: CGFloat, color: UIColor, transition: ContainedViewLayoutTransition) {
++        self.track.backgroundColor = color.withMultipliedAlpha(0.18).cgColor
++        self.fill.backgroundColor = color.cgColor
++        self.mark.backgroundColor = color.cgColor
++        
++        let stripWidth = ChatMessageReadingPlaceView.stripWidth
++        let markSize = ChatMessageReadingPlaceView.markSize
++        self.track.frame = CGRect(x: 0.0, y: 0.0, width: stripWidth, height: self.bounds.height)
++        transition.updateFrame(layer: self.fill, frame: CGRect(x: 0.0, y: 0.0, width: stripWidth, height: max(0.0, position)), beginWithCurrentState: true)
++        transition.updateFrame(layer: self.mark, frame: CGRect(origin: CGPoint(x: (stripWidth - markSize.width) * 0.5, y: position - ChatMessageReadingPlaceView.markAscent), size: markSize), beginWithCurrentState: true)
++    }
++    
++    /// The post has been read to its end: the strip fills up.
++    func finish(transition: ContainedViewLayoutTransition) {
++        var fillFrame = self.fill.frame
++        fillFrame.size.height = self.track.frame.maxY - fillFrame.minY
++        transition.updateFrame(layer: self.fill, frame: fillFrame, beginWithCurrentState: true)
++        var markFrame = self.mark.frame
++        markFrame.origin.y = max(markFrame.minY, self.track.frame.maxY - markFrame.height)
++        transition.updateFrame(layer: self.mark, frame: markFrame, beginWithCurrentState: true)
++    }
++}
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageTextBubbleContentNode/Sources/ChatMessageTextBubbleContentNode.swift b/submodules/TelegramUI/Components/Chat/ChatMessageTextBubbleContentNode/Sources/ChatMessageTextBubbleContentNode.swift
+index 6ef950d4..c02f6036 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatMessageTextBubbleContentNode/Sources/ChatMessageTextBubbleContentNode.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageTextBubbleContentNode/Sources/ChatMessageTextBubbleContentNode.swift
+@@ -28,6 +28,7 @@ import InteractiveTextComponent
+ import ShimmeringMask
+ import StreamingTextReveal
+ import WalletContext
++import ReaderResume
+ 
+ private final class CachedChatMessageText {
+     let text: String
+@@ -83,6 +84,9 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
+     
+     private var quoteHighlightingNode: LinkHighlightingNode?
+     
++    private var readingPlaceView: ChatMessageReadingPlaceView?
++    private var cachedReadingText: (layout: InteractiveTextNodeLayout, text: ChatMessageReadingText)?
++    
+     private var linkProgressRange: NSRange?
+     private var linkProgressView: TextLoadingEffectView?
+     private var linkProgressDisposable: Disposable?
+@@ -1015,6 +1019,8 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
+                                 }
+                             }
+                             
++                            strongSelf.updateReadingPlace(transition: .immediate, isFinished: false)
++                            
+                             strongSelf.updateLinkProgressState()
+                             if let linkPreviewHighlightText = strongSelf.linkPreviewHighlightText {
+                                 strongSelf.updateLinkPreviewTextHighlightState(text: linkPreviewHighlightText)
+@@ -1559,6 +1565,80 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
+         return nil
+     }
+     
++    /// The displayed text and where its paragraphs are, in this node's coordinates. Nil for a text lower than `minHeight`.
++    public func readingText(minHeight: CGFloat) -> ChatMessageReadingText? {
++        guard let item = self.item, let layout = self.textNode.textNode.cachedLayout, layout.size.height >= minHeight, let string = layout.attributedString?.string else {
++            return nil
++        }
++        let textFrame = self.textNode.textNode.frame
++        if let cachedReadingText = self.cachedReadingText, cachedReadingText.layout === layout, cachedReadingText.text.frame == textFrame {
++            return cachedReadingText.text
++        }
++        var paragraphs: [ChatMessageReadingText.Paragraph] = []
++        var lines: [ReaderResumeLine] = []
++        for range in ReaderResumeText.paragraphRanges(in: string) {
++            guard let rects = layout.rangeRects(in: range)?.rects, let first = rects.first else {
++                continue
++            }
++            // An earlier paragraph's lines can only be above: a quote's collapsed tail has none.
++            paragraphs.append(ChatMessageReadingText.Paragraph(
++                range: range,
++                firstLineY: textFrame.minY + first.midY,
++                minY: textFrame.minY + first.minY,
++                maxY: textFrame.minY + rects.reduce(first.maxY, { max($0, $1.maxY) })
++            ))
++            lines.append(contentsOf: rects.map { ReaderResumeLine(minY: Double(textFrame.minY + $0.minY), maxY: Double(textFrame.minY + $0.maxY)) })
++        }
++        let result = ChatMessageReadingText(messageId: item.message.id, string: string, frame: textFrame, paragraphs: paragraphs, lines: lines)
++        self.cachedReadingText = (layout, result)
++        return result
++    }
++    
++    /// The strip at the bubble's edge, filled down to the oval at the paragraph where reading stopped. It is drawn in
++    /// the text's own side inset, so the message's layout does not depend on it, and over `containerNode`, not in it: the
++    /// container would clip the half of the oval that stands out over the edge.
++    public func updateReadingPlace(transition: ContainedViewLayoutTransition, isFinished: Bool) {
++        guard let item = self.item else {
++            return
++        }
++        if let place = item.controllerInteraction.readingPlaces[item.message.id], let text = self.readingText(minHeight: 1.0), let resolution = ReaderResumeText.resolve(place, in: text.string), let paragraph = text.paragraphs.last(where: { $0.range.location <= resolution.range.location }) ?? text.paragraphs.first, text.frame.minX >= ChatMessageReadingPlaceView.minimumTextX {
++            let readingPlaceView: ChatMessageReadingPlaceView
++            var transition = transition
++            if let current = self.readingPlaceView {
++                readingPlaceView = current
++            } else {
++                readingPlaceView = ChatMessageReadingPlaceView()
++                self.readingPlaceView = readingPlaceView
++                self.view.insertSubview(readingPlaceView, aboveSubview: self.containerNode.view)
++                if transition.isAnimated {
++                    readingPlaceView.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.2)
++                }
++                transition = .immediate
++            }
++            let theme = item.presentationData.theme.theme.chat.message
++            let color = item.message.effectivelyIncoming(item.context.account.peerId) ? theme.incoming.accentControlColor : theme.outgoing.accentControlColor
++            // Only along the straight part of the edge: a rounded corner (and the tail) may be at either end of this node.
++            let layoutConstants = ChatMessageItemLayoutConstants.default
++            let cornerRadius = item.presentationData.chatBubbleCorners.mainRadius
++            let minY = max(text.frame.minY + 4.0, cornerRadius)
++            let maxY = max(minY, min(text.frame.maxY - 4.0, text.frame.maxY + layoutConstants.text.bubbleInsets.bottom - cornerRadius))
++            readingPlaceView.frame = CGRect(x: layoutConstants.bubble.strokeInsets.left, y: minY, width: ChatMessageReadingPlaceView.stripWidth, height: maxY - minY)
++            readingPlaceView.update(position: paragraph.firstLineY - minY, color: color, transition: transition)
++        } else if let readingPlaceView = self.readingPlaceView {
++            self.readingPlaceView = nil
++            if transition.isAnimated {
++                if isFinished {
++                    readingPlaceView.finish(transition: transition)
++                }
++                readingPlaceView.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.3, delay: isFinished ? 0.6 : 0.0, removeOnCompletion: false, completion: { [weak readingPlaceView] _ in
++                    readingPlaceView?.removeFromSuperview()
++                })
++            } else {
++                readingPlaceView.removeFromSuperview()
++            }
++        }
++    }
++    
+     public func getQuoteRect(quote: String, offset: Int?) -> CGRect? {
+         var rectsSet: [CGRect] = []
+         if !quote.isEmpty, let cachedLayout = self.textNode.textNode.cachedLayout, let layoutString = cachedLayout.attributedString {
+diff --git a/submodules/TelegramUI/Components/ChatControllerInteraction/BUILD b/submodules/TelegramUI/Components/ChatControllerInteraction/BUILD
+index e373c064..5670e7a1 100644
+--- a/submodules/TelegramUI/Components/ChatControllerInteraction/BUILD
++++ b/submodules/TelegramUI/Components/ChatControllerInteraction/BUILD
+@@ -16,6 +16,7 @@ swift_library(
+         "//submodules/AsyncDisplayKit:AsyncDisplayKit",
+         "//submodules/Display:Display",
+         "//submodules/TelegramCore:TelegramCore",
++        "//submodules/ReaderResume",
+         "//submodules/AccountContext:AccountContext",
+         "//submodules/ChatPresentationInterfaceState:ChatPresentationInterfaceState",
+         "//submodules/TelegramUIPreferences:TelegramUIPreferences",
+diff --git a/submodules/TelegramUI/Components/ChatControllerInteraction/Sources/ChatControllerInteraction.swift b/submodules/TelegramUI/Components/ChatControllerInteraction/Sources/ChatControllerInteraction.swift
+index 8ebe8b4a..d5b180bb 100644
+--- a/submodules/TelegramUI/Components/ChatControllerInteraction/Sources/ChatControllerInteraction.swift
++++ b/submodules/TelegramUI/Components/ChatControllerInteraction/Sources/ChatControllerInteraction.swift
+@@ -3,6 +3,7 @@ import UIKit
+ import SwiftSignalKit
+ import AsyncDisplayKit
+ import TelegramCore
++import ReaderResume
+ import Display
+ import TelegramUIPreferences
+ import AccountContext
+@@ -353,6 +354,8 @@ public final class ChatControllerInteraction: ChatControllerInteractionProtocol
+     public var canPlayMedia: Bool = false
+     public var hiddenMedia: [EngineMessage.Id: [EngineRawMedia]] = [:]
+     public var expandedTranslationMessageStableIds: Set<UInt32> = Set()
++    /// Where reading stopped in the chat's long posts: the strip and the circle at a post's edge.
++    public var readingPlaces: [EngineMessage.Id: ReaderResumePlace] = [:]
+     public var selectionState: ChatInterfaceSelectionState?
+     public var highlightedState: ChatInterfaceHighlightedState?
+     public var contextHighlightedState: ChatInterfaceHighlightedState?
+diff --git a/submodules/TelegramUI/Components/ReadingPlaceHeaderPanelComponent/BUILD b/submodules/TelegramUI/Components/ReadingPlaceHeaderPanelComponent/BUILD
+new file mode 100644
+index 00000000..0114a3a9
+--- /dev/null
++++ b/submodules/TelegramUI/Components/ReadingPlaceHeaderPanelComponent/BUILD
+@@ -0,0 +1,21 @@
++load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
++
++swift_library(
++    name = "ReadingPlaceHeaderPanelComponent",
++    module_name = "ReadingPlaceHeaderPanelComponent",
++    srcs = glob([
++        "Sources/**/*.swift",
++    ]),
++    copts = [
++        "-warnings-as-errors",
++    ],
++    deps = [
++        "//submodules/ComponentFlow",
++        "//submodules/Components/MultilineTextComponent",
++        "//submodules/Display",
++        "//submodules/TelegramPresentationData",
++    ],
++    visibility = [
++        "//visibility:public",
++    ],
++)
+diff --git a/submodules/TelegramUI/Components/ReadingPlaceHeaderPanelComponent/Sources/ReadingPlaceHeaderPanelComponent.swift b/submodules/TelegramUI/Components/ReadingPlaceHeaderPanelComponent/Sources/ReadingPlaceHeaderPanelComponent.swift
+new file mode 100644
+index 00000000..5579af96
+--- /dev/null
++++ b/submodules/TelegramUI/Components/ReadingPlaceHeaderPanelComponent/Sources/ReadingPlaceHeaderPanelComponent.swift
+@@ -0,0 +1,143 @@
++import Foundation
++import UIKit
++import Display
++import TelegramPresentationData
++import ComponentFlow
++import MultilineTextComponent
++
++/// The panel under the navigation bar of a channel that has opened in the middle of a long post.
++public final class ReadingPlaceHeaderPanelComponent: Component {
++    public static let height: CGFloat = 48.0
++    
++    public let theme: PresentationTheme
++    public let strings: PresentationStrings
++    public let percent: Int
++    public let isEdited: Bool
++    public let startOver: () -> Void
++    
++    public init(
++        theme: PresentationTheme,
++        strings: PresentationStrings,
++        percent: Int,
++        isEdited: Bool,
++        startOver: @escaping () -> Void
++    ) {
++        self.theme = theme
++        self.strings = strings
++        self.percent = percent
++        self.isEdited = isEdited
++        self.startOver = startOver
++    }
++    
++    public static func ==(lhs: ReadingPlaceHeaderPanelComponent, rhs: ReadingPlaceHeaderPanelComponent) -> Bool {
++        if lhs.theme !== rhs.theme {
++            return false
++        }
++        if lhs.strings !== rhs.strings {
++            return false
++        }
++        if lhs.percent != rhs.percent {
++            return false
++        }
++        if lhs.isEdited != rhs.isEdited {
++            return false
++        }
++        return true
++    }
++    
++    public final class View: UIView {
++        private let circle = SimpleLayer()
++        private let title = ComponentView<Empty>()
++        private let text = ComponentView<Empty>()
++        private let buttonTitle = ComponentView<Empty>()
++        private let button = HighlightTrackingButton()
++        
++        private var component: ReadingPlaceHeaderPanelComponent?
++        
++        override init(frame: CGRect) {
++            super.init(frame: frame)
++            
++            self.layer.addSublayer(self.circle)
++            self.addSubview(self.button)
++            self.button.addTarget(self, action: #selector(self.buttonPressed), for: .touchUpInside)
++            self.button.highligthedChanged = { [weak self] highlighted in
++                guard let self, let buttonTitleView = self.buttonTitle.view else {
++                    return
++                }
++                let transition: ComponentTransition = highlighted ? .immediate : .easeInOut(duration: 0.2)
++                transition.setAlpha(view: buttonTitleView, alpha: highlighted ? 0.4 : 1.0)
++            }
++        }
++        
++        required init?(coder: NSCoder) {
++            fatalError("init(coder:) has not been implemented")
++        }
++        
++        @objc private func buttonPressed() {
++            self.component?.startOver()
++        }
++        
++        func update(component: ReadingPlaceHeaderPanelComponent, availableSize: CGSize, transition: ComponentTransition) -> CGSize {
++            self.component = component
++            
++            let size = CGSize(width: availableSize.width, height: ReadingPlaceHeaderPanelComponent.height)
++            let accentColor = component.theme.chat.inputPanel.panelControlAccentColor
++            let sideInset: CGFloat = 16.0
++            
++            let circleSize: CGFloat = 12.0
++            self.circle.backgroundColor = component.theme.chat.message.incoming.accentControlColor.cgColor
++            self.circle.cornerRadius = circleSize * 0.5
++            self.circle.frame = CGRect(x: sideInset, y: floorToScreenPixels((size.height - circleSize) * 0.5), width: circleSize, height: circleSize)
++            
++            let buttonTitleSize = self.buttonTitle.update(
++                transition: .immediate,
++                component: AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: component.strings.Chat_ReadingPlace_StartOver, font: Font.medium(15.0), textColor: accentColor)), maximumNumberOfLines: 1)),
++                environment: {},
++                containerSize: CGSize(width: size.width * 0.4, height: 100.0)
++            )
++            let buttonFrame = CGRect(x: size.width - sideInset * 2.0 - buttonTitleSize.width, y: 0.0, width: buttonTitleSize.width + sideInset * 2.0, height: size.height)
++            if let buttonTitleView = self.buttonTitle.view {
++                if buttonTitleView.superview == nil {
++                    buttonTitleView.isUserInteractionEnabled = false
++                    self.addSubview(buttonTitleView)
++                }
++                buttonTitleView.frame = CGRect(origin: CGPoint(x: buttonFrame.minX + sideInset, y: floorToScreenPixels((size.height - buttonTitleSize.height) * 0.5)), size: buttonTitleSize)
++            }
++            self.button.frame = buttonFrame
++            self.button.accessibilityLabel = component.strings.Chat_ReadingPlace_StartOver
++            
++            let textX = sideInset + circleSize + 12.0
++            let textWidth = max(1.0, buttonFrame.minX - textX)
++            let titleString = component.isEdited ? component.strings.Chat_ReadingPlace_EditedTitle : component.strings.Chat_ReadingPlace_Title("\(component.percent)%").string
++            let textString = component.isEdited ? component.strings.Chat_ReadingPlace_EditedText : component.strings.Chat_ReadingPlace_Text
++            for (view, string, y) in [
++                (self.title, NSAttributedString(string: titleString, font: Font.semibold(14.0), textColor: component.theme.rootController.navigationBar.primaryTextColor), 7.0 as CGFloat),
++                (self.text, NSAttributedString(string: textString, font: Font.regular(13.0), textColor: component.theme.rootController.navigationBar.secondaryTextColor), 25.0 as CGFloat)
++            ] {
++                let textSize = view.update(
++                    transition: .immediate,
++                    component: AnyComponent(MultilineTextComponent(text: .plain(string), maximumNumberOfLines: 1)),
++                    environment: {},
++                    containerSize: CGSize(width: textWidth, height: 100.0)
++                )
++                if let textView = view.view {
++                    if textView.superview == nil {
++                        textView.isUserInteractionEnabled = false
++                        self.addSubview(textView)
++                    }
++                    textView.frame = CGRect(origin: CGPoint(x: textX, y: y), size: textSize)
++                }
++            }
++            
++            return size
++        }
++    }
++    
++    public func makeView() -> View {
++        return View(frame: CGRect())
++    }
++    
++    public func update(view: View, availableSize: CGSize, state: EmptyComponentState, environment: Environment<Empty>, transition: ComponentTransition) -> CGSize {
++        return view.update(component: self, availableSize: availableSize, transition: transition)
++    }
++}
+diff --git a/submodules/TelegramUI/Sources/AppDelegate.swift b/submodules/TelegramUI/Sources/AppDelegate.swift
+index 6444271d..7c5fd765 100644
+--- a/submodules/TelegramUI/Sources/AppDelegate.swift
++++ b/submodules/TelegramUI/Sources/AppDelegate.swift
+@@ -710,14 +710,21 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+         let isUITest = CommandLine.arguments.contains("--ui-test")
+ 
+         let rootPath: String
+-        if isUITest {
++        if OfflineDemo.isEnabled {
++            // The offline demo's account lives apart from any real one and starts afresh at every launch.
++            let demoDataPath = appGroupUrl.path + "/telegram-offline-demo-data"
++            if !OfflineDemo.keepsData {
++                let _ = try? FileManager.default.removeItem(atPath: demoDataPath)
++            }
++            rootPath = rootPathForBasePath(demoDataPath)
++        } else if isUITest {
+             let testDataPath = appGroupUrl.path + "/telegram-ui-tests-data"
+             let _ = try? FileManager.default.removeItem(atPath: testDataPath)
+             rootPath = rootPathForBasePath(testDataPath)
+         } else {
+             rootPath = rootPathForBasePath(appGroupUrl.path)
+         }
+-        if !isUITest {
++        if !isUITest && !OfflineDemo.isEnabled {
+             performAppGroupUpgrades(appGroupPath: appGroupUrl.path, rootPath: rootPath)
+         }
+         
+@@ -1473,6 +1480,11 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+             |> deliverOnMainQueue
+             |> map { accountAndSettings -> UnauthorizedApplicationContext? in
+                 return accountAndSettings.flatMap { account, otherAccountPhoneNumbers in
++                    if OfflineDemo.isEnabled {
++                        // No sign-in: the demo account is seeded locally, and the app switches to it.
++                        let _ = OfflineDemo.seedAccount(accountManager: sharedApplicationContext.sharedContext.accountManager, account: account, seed: offlineDemoSeed()).startStandalone()
++                        return nil
++                    }
+                     return UnauthorizedApplicationContext(apiId: buildConfig.apiId, apiHash: buildConfig.apiHash, sharedContext: sharedApplicationContext.sharedContext, account: account, otherAccountPhoneNumbers: otherAccountPhoneNumbers)
+                 }
+             }
+@@ -1516,6 +1528,10 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+                     self.mainWindow.debugAction = nil
+                     self.mainWindow.viewController = context.rootController
+                     
++                    if OfflineDemo.isEnabled {
++                        OfflineDemoController.start(context: context.context)
++                    }
++                    
+                     #if DEBUG
+                     if firstTime {
+                         self.runCommentsCacheResetLaunchArguments(context: context.context)
+diff --git a/submodules/TelegramUI/Sources/ApplicationContext.swift b/submodules/TelegramUI/Sources/ApplicationContext.swift
+index 36e9aaa0..066418e5 100644
+--- a/submodules/TelegramUI/Sources/ApplicationContext.swift
++++ b/submodules/TelegramUI/Sources/ApplicationContext.swift
+@@ -98,6 +98,18 @@ final class UnauthorizedApplicationContext {
+     }
+ }
+ 
++/// Both signals' values, as they come (the offline demo's scripted messages beside received ones).
++private func offlineDemoMerged<T>(_ lhs: Signal<T, NoError>, _ rhs: Signal<T, NoError>) -> Signal<T, NoError> {
++    return Signal { subscriber in
++        let lhsDisposable = lhs.start(next: subscriber.putNext)
++        let rhsDisposable = rhs.start(next: subscriber.putNext)
++        return ActionDisposable {
++            lhsDisposable.dispose()
++            rhsDisposable.dispose()
++        }
++    }
++}
++
+ final class AuthorizedApplicationContext {
+     let sharedApplicationContext: SharedApplicationContext
+     let mainWindow: Window1
+@@ -300,7 +312,9 @@ final class AuthorizedApplicationContext {
+         }))
+ 
+         let engine = context.engine
+-        self.notificationMessagesDisposable.set((context.account.stateManager.notificationMessages
++        // The offline demo's scripted messages arrive as received ones do (`OfflineDemo`).
++        let receivedNotificationMessages = OfflineDemo.isEnabled ? offlineDemoMerged(context.account.stateManager.notificationMessages, OfflineDemo.notificationMessages) : context.account.stateManager.notificationMessages
++        self.notificationMessagesDisposable.set((receivedNotificationMessages
+         |> mapToSignal { messageList in
+             return engine.data.get(EngineDataMap(
+                 messageList.compactMap { item -> TelegramEngine.EngineData.Item.Messages.ChatListIndex? in
+@@ -490,7 +504,7 @@ final class AuthorizedApplicationContext {
+                                             }
+ 
+                                             if !processed {
+-                                                strongSelf.context.sharedContext.navigateToChatController(NavigateToChatControllerParams(navigationController: strongSelf.rootController, context: strongSelf.context, chatLocation: chatLocation))
++                                                navigateToChatControllerImpl(NavigateToChatControllerParams(navigationController: strongSelf.rootController, context: strongSelf.context, chatLocation: chatLocation), opensAtReadingPlace: false)
+                                             }
+ 
+                                             return false
+@@ -975,11 +989,11 @@ final class AuthorizedApplicationContext {
+                         )
+                         completion(nil)
+                     } else {
+-                        self.context.sharedContext.navigateToChatController(NavigateToChatControllerParams(navigationController: self.rootController, context: self.context, chatLocation: chatLocation, subject: alwaysKeepMessageId || isOutgoingMessage ? messageId.flatMap { .message(id: .id($0), highlight: ChatControllerSubject.MessageHighlight(quote: nil), timecode: nil, setupReply: false) } : nil, activateInput: activateInput ? .text : nil, completion: { controller in
++                        navigateToChatControllerImpl(NavigateToChatControllerParams(navigationController: self.rootController, context: self.context, chatLocation: chatLocation, subject: alwaysKeepMessageId || isOutgoingMessage ? messageId.flatMap { .message(id: .id($0), highlight: ChatControllerSubject.MessageHighlight(quote: nil), timecode: nil, setupReply: false) } : nil, activateInput: activateInput ? .text : nil, completion: { controller in
+                             completion(controller)
+                         }, chatListCompletion: { controller in
+                             completion(controller)
+-                        }))
++                        }), opensAtReadingPlace: messageId == nil)
+                     }
+                 })
+             } else {
+diff --git a/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift b/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift
+index bacb57f8..7cb28652 100644
+--- a/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift
++++ b/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift
+@@ -1402,6 +1402,10 @@ extension ChatControllerImpl {
+                 }
+             }
+         }
++        self.chatDisplayNode.navigateButtons.readingPlacePressed = { [weak self] in
++            self?.chatDisplayNode.historyNode.readingPlaceTracker?.returnToPlace()
++        }
++        
+         self.chatDisplayNode.navigateButtons.upPressed = { [weak self] in
+             guard let self else {
+                 return
+@@ -5425,6 +5429,13 @@ extension ChatControllerImpl {
+             strongSelf.chatDisplayNode.updatePlainInputSeparatorAlpha(plainInputSeparatorAlpha, transition: .animated(duration: 0.2, curve: .easeInOut))
+         }
+         
++        historyNode.readingPlaceTracker?.statusUpdated = { [weak self, weak historyNode] status in
++            guard let self, let historyNode, self.chatDisplayNode.historyNode === historyNode else {
++                return
++            }
++            self.updateReadingPlaceStatus(status)
++        }
++        
+         historyNode.scrolledToIndex = { [weak self, weak historyNode] toSubject, initial in
+             if let strongSelf = self, case let .message(index) = toSubject.index {
+                 // A history node created by an in-place thread switch carries its own `.message` subject while the
+diff --git a/submodules/TelegramUI/Sources/ChatController.swift b/submodules/TelegramUI/Sources/ChatController.swift
+index 51ea8df4..b1e35f29 100644
+--- a/submodules/TelegramUI/Sources/ChatController.swift
++++ b/submodules/TelegramUI/Sources/ChatController.swift
+@@ -641,6 +641,8 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+     
+     public var purposefulAction: (() -> Void)?
+     public var dismissPreviewing: ((Bool) -> (() -> Void))?
++    /// Whether a channel left in the middle of a long post opens there. Set at creation: `init` already makes the history.
++    let opensAtReadingPlace: Bool
+     /// The recommendation visit the chat was opened for (`NavigateToChatControllerParams.feedRecommendationVisit`),
+     /// handed to the history's reads.
+     var feedRecommendationVisit: EngineFeedRecommendationVisit? {
+@@ -734,6 +736,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+         customChatNavigationStack: [EnginePeer.Id]? = nil,
+         showsUnreadChatsBackBadge: Bool = true,
+         initialTextInputState: ChatTextInputState? = nil,
++        opensAtReadingPlace: Bool = true,
+         params: ChatControllerParams? = nil
+     ) {
+         self.initTimestamp = CFAbsoluteTimeGetCurrent()
+@@ -747,6 +750,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+         self.chatLocationContextHolder = chatLocationContextHolder
+         self.subject = subject
+         self.initialTextInputState = initialTextInputState
++        self.opensAtReadingPlace = opensAtReadingPlace
+         self.botStart = botStart
+         self.attachBotStart = attachBotStart
+         self.botAppStart = botAppStart
+@@ -6859,6 +6863,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+             if let strongSelf = self, strongSelf.isNodeLoaded {
+                 if !value {
+                     strongSelf.saveInterfaceState()
++                    strongSelf.chatDisplayNode.historyNode.readingPlaceTracker?.save()
+                     strongSelf.raiseToListen?.applicationResignedActive()
+                     
+                     strongSelf.stopMediaRecorder()
+@@ -8239,6 +8244,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+         self.historyReadsSuspendedWhileCovered = false
+         self.updateIsOnScreen()
+         self.saveInterfaceState()
++        self.chatDisplayNode.historyNode.readingPlaceTracker?.save()
+         
+         self.dismissAllTooltips()
+         
+@@ -9656,7 +9662,14 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+         self.dismissMediaRecorder(.pause)
+     }
+     
++    func updateReadingPlaceStatus(_ status: ChatReadingPlaceStatus) {
++        self.chatDisplayNode.readingPlaceOpened = status.opened
++        self.updateDownButtonVisibility()
++    }
++    
+     func updateDownButtonVisibility() {
++        self.chatDisplayNode.navigateButtons.displaysReadingPlace = self.chatDisplayNode.historyNode.readingPlaceTracker?.status.displaysReturn == true && self.presentationInterfaceState.search == nil
++        
+         let recordingMediaMessage = self.audioRecorderValue != nil || self.videoRecorderValue != nil || self.presentationInterfaceState.interfaceState.mediaDraftState != nil
+         
+         var ignoreSearchState = false
+diff --git a/submodules/TelegramUI/Sources/ChatControllerNode.swift b/submodules/TelegramUI/Sources/ChatControllerNode.swift
+index ea9b3ab6..8155b47b 100644
+--- a/submodules/TelegramUI/Sources/ChatControllerNode.swift
++++ b/submodules/TelegramUI/Sources/ChatControllerNode.swift
+@@ -64,6 +64,7 @@ import LiveLocationHeaderPanelComponent
+ import TranslateHeaderPanelComponent
+ import AdPanelHeaderPanelComponent
+ import MessageFeeHeaderPanelComponent
++import ReadingPlaceHeaderPanelComponent
+ import LegacyChatHeaderPanelComponent
+ import ChatSearchNavigationContentNode
+ import GroupCallHeaderPanelComponent
+@@ -446,6 +447,15 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
+     var dismissUrlPreview: () -> Void = { }
+     var setupSendActionOnViewUpdate: (@escaping () -> Void, Int64?) -> Void = { _, _ in }
+     var requestLayout: (ContainedViewLayoutTransition) -> Void = { _ in }
++    
++    /// The channel has just opened in the middle of a long post: the panel that says so.
++    var readingPlaceOpened: ChatReadingPlaceStatus.Opened? {
++        didSet {
++            if self.readingPlaceOpened != oldValue {
++                self.requestLayout(.animated(duration: 0.4, curve: .spring))
++            }
++        }
++    }
+     var dismissAsOverlay: () -> Void = { }
+     
+     var interfaceInteraction: ChatPanelInterfaceInteraction?
+@@ -1042,7 +1052,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
+         }
+ 
+         var getMessageTransitionNode: (() -> ChatMessageTransitionNodeImpl?)?
+-        self.historyNode = ChatHistoryListNodeImpl(context: context, updatedPresentationData: controller?.updatedPresentationData ?? (context.sharedContext.currentPresentationData.with({ $0 }), context.sharedContext.presentationData), chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, adMessagesContext: self.adMessagesContext, tag: tag.flatMap { .tag($0) }, source: source, subject: subject, controllerInteraction: controllerInteraction, selectedMessages: self.selectedMessagesPromise.get(), rotated: historyNodeRotated, forcesCoreListBackend: ChatControllerNode.historyForcesCoreListBackend(chatPresentationInterfaceState.mode), isChatPreview: isChatPreview, messageTransitionNode: {
++        self.historyNode = ChatHistoryListNodeImpl(context: context, updatedPresentationData: controller?.updatedPresentationData ?? (context.sharedContext.currentPresentationData.with({ $0 }), context.sharedContext.presentationData), chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, adMessagesContext: self.adMessagesContext, tag: tag.flatMap { .tag($0) }, source: source, subject: subject, controllerInteraction: controllerInteraction, selectedMessages: self.selectedMessagesPromise.get(), rotated: historyNodeRotated, forcesCoreListBackend: ChatControllerNode.historyForcesCoreListBackend(chatPresentationInterfaceState.mode), isChatPreview: isChatPreview, opensAtReadingPlace: controller?.opensAtReadingPlace ?? true, messageTransitionNode: {
+             return getMessageTransitionNode?()
+         })
+ 
+@@ -2082,6 +2092,23 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
+             )
+         }
+         
++        // The last one: it comes and goes without moving the panels above it.
++        if !hideTopPanels, let readingPlaceOpened = self.readingPlaceOpened {
++            headerPanels.append(HeaderPanelContainerComponent.Panel(
++                key: "readingPlace",
++                orderIndex: 6,
++                component: AnyComponent(ReadingPlaceHeaderPanelComponent(
++                    theme: self.chatPresentationInterfaceState.theme,
++                    strings: self.chatPresentationInterfaceState.strings,
++                    percent: readingPlaceOpened.percent,
++                    isEdited: readingPlaceOpened.isEdited,
++                    startOver: { [weak self] in
++                        self?.historyNode.readingPlaceTracker?.startOver()
++                    }
++                )))
++            )
++        }
++        
+         var floatingTopicsPanelInsets = UIEdgeInsets()
+         
+         var headerPanelsSize: CGSize?
+@@ -2108,6 +2135,10 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
+             )
+             headerPanelsSize = headerPanelsSizeValue
+             floatingTopicsPanelInsets.top += headerPanelsSizeValue.height
++            if !hideTopPanels, self.readingPlaceOpened != nil {
++                // Shown over the messages: the text being read must not move when the panel goes away.
++                floatingTopicsPanelInsets.top -= ReadingPlaceHeaderPanelComponent.height
++            }
+         } else if let headerPanelsView = self.headerPanelsView {
+             self.headerPanelsView = nil
+             if let headerPanelsComponentView = headerPanelsView.view {
+@@ -2981,6 +3012,9 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
+         
+         listInsets.left += floatingTopicsPanelInsets.left
+         listInsets.bottom += floatingTopicsPanelInsets.top
++        // The panel is 4 points below the navigation bar, and joined to the panels above it when there are any (the list
++        // starts 8 points below those).
++        self.historyNode.readingPlaceTracker?.panelOverlap = ReadingPlaceHeaderPanelComponent.height + (floatingTopicsPanelInsets.top == 0.0 ? 4.0 : -4.0)
+         
+         childContentInsets.top = listInsets.bottom
+         if !self.ownsBackgroundNode && !self.historyNode.rotated {
+@@ -3101,7 +3135,11 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
+             }
+         }
+         if let topBackgroundEdgeEffectNode {
+-            let topExtent: CGFloat = 34.0
++            var topExtent: CGFloat = 34.0
++            if !hideTopPanels, self.readingPlaceOpened != nil {
++                // The list's inset leaves this panel out; the text fades out under it as it does under the others.
++                topExtent += ReadingPlaceHeaderPanelComponent.height
++            }
+             var blurFrame = CGRect(origin: CGPoint(), size: CGSize(width: layout.size.width, height: max(100.0, listInsets.bottom + topExtent)))
+             blurFrame.origin.y = listInsets.bottom + topExtent - blurFrame.height
+             transition.updateFrame(node: topBackgroundEdgeEffectNode, frame: blurFrame)
+diff --git a/submodules/TelegramUI/Sources/ChatHistoryListNode.swift b/submodules/TelegramUI/Sources/ChatHistoryListNode.swift
+index 8ca5944c..b555c327 100644
+--- a/submodules/TelegramUI/Sources/ChatHistoryListNode.swift
++++ b/submodules/TelegramUI/Sources/ChatHistoryListNode.swift
+@@ -679,6 +679,9 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
+         return self.hasVisiblePlayableItemNodesPromise.get()
+     }
+     
++    /// Where reading stopped in the channel's long posts; nil in every other chat.
++    private(set) var readingPlaceTracker: ChatReadingPlaceTracker?
++    
+     private var isInteractivelyScrollingValue: Bool = false
+     private let isInteractivelyScrollingPromise = ValuePromise<Bool>(false, ignoreRepeated: true)
+     var isInteractivelyScrolling: Signal<Bool, NoError> {
+@@ -1072,6 +1075,7 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
+         rotated: Bool = false,
+         forcesCoreListBackend: Bool = false,
+         isChatPreview: Bool,
++        opensAtReadingPlace: Bool = true,
+         messageTransitionNode: @escaping () -> ChatMessageTransitionNodeImpl?
+     ) {
+         self.initTimestamp = CFAbsoluteTimeGetCurrent()
+@@ -1226,6 +1230,17 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
+ 
+         super.init()
+         
++        if rotated, !isChatPreview, tag == nil, case .bubbles = mode, case .default = source, case let .peer(peerId) = chatLocation, peerId.namespace == Namespaces.Peer.CloudChannel {
++            switch subject {
++            case .none, .message:
++                let readingPlaceTracker = ChatReadingPlaceTracker(context: context, peerId: peerId, controllerInteraction: controllerInteraction, opensAtPlace: opensAtReadingPlace)
++                readingPlaceTracker.historyNode = self
++                self.readingPlaceTracker = readingPlaceTracker
++            default:
++                break
++            }
++        }
++        
+         // Force-load this node's view in the initializer. ChatHistoryListNodeImpl used to *be* the
+         // ListViewImpl, whose view was loaded eagerly during init, so `self.isNodeLoaded` was always
+         // true. Code paths such as enqueueHistoryViewTransition gate on `self.isNodeLoaded`. Now that
+@@ -1428,6 +1443,8 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
+                     strongSelf.messageReadMetricsTracker?.reportUserActivity()
+                 }
+                 strongSelf.updateMessageReadTracker()
++                
++                strongSelf.readingPlaceTracker?.historyScrolled(isInteractive: strongSelf.isInteractivelyScrollingValue)
+             }
+         }
+         
+@@ -1456,6 +1473,7 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
+                 isLanding: self.overscrollActionDwell != nil || self.overscrollActionReleaseAnimator != nil
+             )
+             self.isInteractivelyScrollingValue = true
++            self.readingPlaceTracker?.beginScroll()
+             self.isInteractivelyScrollingPromise.set(true)
+             //self.pinToTopStableId = nil
+             self.beganDragging?()
+@@ -1530,6 +1548,7 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
+             }
+             strongSelf.isInteractivelyScrollingValue = false
+             strongSelf.isInteractivelyScrollingPromise.set(false)
++            strongSelf.readingPlaceTracker?.save()
+             //strongSelf.updateHistoryScrollingArea(transition: .immediate)
+         }
+ 
+@@ -1905,8 +1924,8 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
+                 }
+                 return true
+             })
+-            |> mapToSignal { location, ignoreMessagesInTimestampRange, ignoreMessageIds in
+-                return chatHistoryViewForLocation(location, ignoreMessagesInTimestampRange: ignoreMessagesInTimestampRange, ignoreMessageIds: ignoreMessageIds, context: context, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, scheduled: isScheduledMessages, fixedCombinedReadStates: fixedCombinedReadStates.with { $0 }, tag: tag, appendMessagesFromTheSameGroup: appendMessagesFromTheSameGroup, additionalData: additionalData, orderStatistics: [], useRootInterfaceStateForThread: useRootInterfaceStateForThread)
++            |> mapToSignal { [weak self] location, ignoreMessagesInTimestampRange, ignoreMessageIds in
++                return chatHistoryViewForLocation(location, ignoreMessagesInTimestampRange: ignoreMessagesInTimestampRange, ignoreMessageIds: ignoreMessageIds, context: context, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, scheduled: isScheduledMessages, fixedCombinedReadStates: fixedCombinedReadStates.with { $0 }, tag: tag, appendMessagesFromTheSameGroup: appendMessagesFromTheSameGroup, additionalData: additionalData, orderStatistics: [], useRootInterfaceStateForThread: useRootInterfaceStateForThread, readingPlaceOpening: self?.readingPlaceTracker?.opening)
+                 |> beforeNext { viewUpdate in
+                     switch viewUpdate {
+                         case let .HistoryView(view, _, _, _, _, _, _):
+@@ -4237,6 +4256,20 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
+         self.chatHistoryLocationValue = ChatHistoryLocationInput(content: .Scroll(subject: MessageHistoryScrollToSubject(index: .message(toIndex), quote: quote.flatMap { quote in MessageHistoryScrollToSubject.Quote(string: quote.string, offset: quote.offset) }, subject: subject, setupReply: setupReply), anchorIndex: .message(toIndex), sourceIndex: .message(fromIndex), scrollPosition: scrollPosition, animated: animated, highlight: highlight, setupReply: setupReply), id: self.takeNextHistoryLocationId())
+     }
+     
++    /// The part of the list not covered by the navigation bar and the input panel, in list coordinates: the list is
++    /// rotated, so the top of the screen is its far edge.
++    var readingVisibleArea: (top: CGFloat, bottom: CGFloat)? {
++        let height = self.listView.visibleSize.height
++        if height <= 0.0 {
++            return nil
++        }
++        return (height - self.listView.insets.bottom, self.listView.insets.top)
++    }
++    
++    func scrollToReadingPlace(_ index: MessageIndex, position: ListViewScrollPosition) {
++        self.scrollToMessage(from: self.anchorMessageInCurrentHistoryView()?.index ?? index, to: index, animated: true, highlight: false, scrollPosition: position)
++    }
++    
+     public func anchorMessageInCurrentHistoryView() -> EngineMessage? {
+         if let historyView = self.historyView {
+             if let visibleRange = self.listView.displayedItemRange.visibleRange {
+diff --git a/submodules/TelegramUI/Sources/ChatHistoryNavigationButtonNode.swift b/submodules/TelegramUI/Sources/ChatHistoryNavigationButtonNode.swift
+index 9b800f7e..4d30d5f6 100644
+--- a/submodules/TelegramUI/Sources/ChatHistoryNavigationButtonNode.swift
++++ b/submodules/TelegramUI/Sources/ChatHistoryNavigationButtonNode.swift
+@@ -17,6 +17,16 @@ enum ChatHistoryNavigationButtonType {
+     case mentions
+     case reactions
+     case pollVotes
++    case readingPlace
++}
++
++/// A plain filled circle, the same mark as at the edge of the post.
++private func readingPlaceButtonImage(_ theme: PresentationTheme) -> UIImage? {
++    return generateImage(CGSize(width: 40.0, height: 40.0), rotatedContext: { size, context in
++        context.clear(CGRect(origin: CGPoint(), size: size))
++        context.setFillColor(theme.chat.message.incoming.accentControlColor.cgColor)
++        context.fillEllipse(in: CGRect(origin: CGPoint(), size: size).insetBy(dx: 11.0, dy: 11.0))
++    })?.withRenderingMode(.alwaysOriginal)
+ }
+ 
+ class ChatHistoryNavigationButtonNode: ContextControllerSourceNode {
+@@ -73,6 +83,8 @@ class ChatHistoryNavigationButtonNode: ContextControllerSourceNode {
+             self.imageView.image = PresentationResourcesChat.chatHistoryReactionsButtonImage(theme)
+         case .pollVotes:
+             self.imageView.image = PresentationResourcesChat.chatHistoryPollVotesButtonImage(theme)
++        case .readingPlace:
++            self.imageView.image = readingPlaceButtonImage(theme)
+         }
+         
+         self.badgeBackgroundView = GlassBackgroundView()
+@@ -144,6 +156,8 @@ class ChatHistoryNavigationButtonNode: ContextControllerSourceNode {
+                 self.imageView.image = PresentationResourcesChat.chatHistoryReactionsButtonImage(theme)
+             case .pollVotes:
+                 self.imageView.image = PresentationResourcesChat.chatHistoryPollVotesButtonImage(theme)
++            case .readingPlace:
++                self.imageView.image = readingPlaceButtonImage(theme)
+             }
+             
+             self.badgeBackgroundView.update(size: self.badgeBackgroundView.bounds.size, cornerRadius: self.badgeBackgroundView.bounds.height * 0.5, isDark: theme.overallDarkAppearance, tintColor: .init(kind: .custom(style: .default, color: theme.chat.inputPanel.actionControlFillColor)), transition: .immediate)
+diff --git a/submodules/TelegramUI/Sources/ChatHistoryNavigationButtons.swift b/submodules/TelegramUI/Sources/ChatHistoryNavigationButtons.swift
+index d70b2158..2d3e514d 100644
+--- a/submodules/TelegramUI/Sources/ChatHistoryNavigationButtons.swift
++++ b/submodules/TelegramUI/Sources/ChatHistoryNavigationButtons.swift
+@@ -36,6 +36,7 @@ final class ChatHistoryNavigationButtons: ASDisplayNode {
+     let mentionsButton: ChatHistoryNavigationButtonNode
+     let downButton: ChatHistoryNavigationButtonNode
+     let upButton: ChatHistoryNavigationButtonNode
++    let readingPlaceButton: ChatHistoryNavigationButtonNode
+     
+     var downPressed: (() -> Void)? {
+         didSet {
+@@ -49,6 +50,21 @@ final class ChatHistoryNavigationButtons: ASDisplayNode {
+         }
+     }
+     
++    var readingPlacePressed: (() -> Void)? {
++        didSet {
++            self.readingPlaceButton.tapped = self.readingPlacePressed
++        }
++    }
++    
++    /// The paragraph where reading stopped is off screen.
++    var displaysReadingPlace: Bool = false {
++        didSet {
++            if oldValue != self.displaysReadingPlace {
++                let _ = self.updateLayout(transition: .animated(duration: 0.3, curve: .spring))
++            }
++        }
++    }
++    
+     var reactionsPressed: (() -> Void)?
+     var pollVotesPressed: (() -> Void)?
+     var mentionsPressed: (() -> Void)?
+@@ -145,11 +161,16 @@ final class ChatHistoryNavigationButtons: ASDisplayNode {
+         self.upButton.alpha = 0.0
+         self.upButton.isHidden = true
+         
++        self.readingPlaceButton = ChatHistoryNavigationButtonNode(theme: theme, preferClearGlass: preferClearGlass, backgroundNode: backgroundNode, type: .readingPlace)
++        self.readingPlaceButton.alpha = 0.0
++        self.readingPlaceButton.isHidden = true
++        
+         super.init()
+         
+         self.addSubnode(self.reactionsButton)
+         self.addSubnode(self.pollVotesButton)
+         self.addSubnode(self.mentionsButton)
++        self.addSubnode(self.readingPlaceButton)
+         self.addSubnode(self.downButton)
+         self.addSubnode(self.upButton)
+         
+@@ -167,6 +188,7 @@ final class ChatHistoryNavigationButtons: ASDisplayNode {
+         
+         self.downButton.isGestureEnabled = false
+         self.upButton.isGestureEnabled = false
++        self.readingPlaceButton.isGestureEnabled = false
+         
+         self.updateAccessibility()
+     }
+@@ -187,6 +209,7 @@ final class ChatHistoryNavigationButtons: ASDisplayNode {
+         self.mentionsButton.updateTheme(theme: theme, preferClearGlass: preferClearGlass, backgroundNode: backgroundNode)
+         self.downButton.updateTheme(theme: theme, preferClearGlass: preferClearGlass, backgroundNode: backgroundNode)
+         self.upButton.updateTheme(theme: theme, preferClearGlass: preferClearGlass, backgroundNode: backgroundNode)
++        self.readingPlaceButton.updateTheme(theme: theme, preferClearGlass: preferClearGlass, backgroundNode: backgroundNode)
+         
+         if stringsUpdated {
+             self.updateAccessibility()
+@@ -203,6 +226,7 @@ final class ChatHistoryNavigationButtons: ASDisplayNode {
+         }
+         self.downButton.accessibilityValue = self.unreadCount != 0 ? self.strings.VoiceOver_Chat_UnreadMessages(self.unreadCount) : nil
+         self.upButton.accessibilityLabel = self.strings.VoiceOver_Chat_PreviousResult
++        self.readingPlaceButton.accessibilityLabel = self.strings.Chat_ReadingPlace_Return
+         self.mentionsButton.accessibilityLabel = self.strings.VoiceOver_Chat_NextMention
+         self.mentionsButton.accessibilityValue = self.mentionsButton.badge.isEmpty ? nil : self.mentionsButton.badge
+         self.reactionsButton.accessibilityLabel = self.strings.VoiceOver_Chat_NextReaction
+@@ -235,6 +259,11 @@ final class ChatHistoryNavigationButtons: ASDisplayNode {
+         upFrame.origin.y += rect.minY
+         self.upButton.update(rect: upFrame, within: containerSize, transition: transition)
+         
++        var readingPlaceFrame = self.readingPlaceButton.frame
++        readingPlaceFrame.origin.x += rect.minX
++        readingPlaceFrame.origin.y += rect.minY
++        self.readingPlaceButton.update(rect: readingPlaceFrame, within: containerSize, transition: transition)
++        
+         var downFrame = self.downButton.frame
+         downFrame.origin.x += rect.minX
+         downFrame.origin.y += rect.minY
+@@ -288,6 +317,24 @@ final class ChatHistoryNavigationButtons: ASDisplayNode {
+             transition.updateTransformScale(node: self.upButton, scale: 0.2)
+         }
+         
++        // Right above the up and down buttons, below the mentions.
++        let readingPlaceOffset = mentionsOffset
++        if self.displaysReadingPlace {
++            mentionsOffset += buttonSize.height + 12.0
++            
++            self.readingPlaceButton.isHidden = false
++            transition.updateAlpha(node: self.readingPlaceButton, alpha: 1.0)
++            transition.updateTransformScale(node: self.readingPlaceButton, scale: 1.0)
++        } else {
++            transition.updateAlpha(node: self.readingPlaceButton, alpha: 0.0, completion: { [weak self] completed in
++                guard let self, completed else {
++                    return
++                }
++                self.readingPlaceButton.isHidden = true
++            })
++            transition.updateTransformScale(node: self.readingPlaceButton, scale: 0.2)
++        }
++        
+         if self.mentionCount != 0 {
+             reactionsOffset += buttonSize.height + 12.0
+             
+@@ -336,12 +383,14 @@ final class ChatHistoryNavigationButtons: ASDisplayNode {
+         if self.isChatRotated {
+             transition.updatePosition(node: self.downButton, position: CGRect(origin: CGPoint(x: 0.0, y: completeSize.height - buttonSize.height), size: buttonSize).center)
+             transition.updatePosition(node: self.upButton, position: CGRect(origin: CGPoint(x: 0.0, y: completeSize.height - buttonSize.height - upOffset), size: buttonSize).center)
++            transition.updatePosition(node: self.readingPlaceButton, position: CGRect(origin: CGPoint(x: 0.0, y: completeSize.height - buttonSize.height - readingPlaceOffset), size: buttonSize).center)
+             transition.updatePosition(node: self.mentionsButton, position: CGRect(origin: CGPoint(x: 0.0, y: completeSize.height - buttonSize.height - mentionsOffset), size: buttonSize).center)
+             transition.updatePosition(node: self.reactionsButton, position: CGRect(origin: CGPoint(x: 0.0, y: completeSize.height - buttonSize.height - mentionsOffset - reactionsOffset), size: buttonSize).center)
+             transition.updatePosition(node: self.pollVotesButton, position: CGRect(origin: CGPoint(x: 0.0, y: completeSize.height - buttonSize.height - mentionsOffset - reactionsOffset - pollVotesOffset), size: buttonSize).center)
+         } else {
+             transition.updatePosition(node: self.downButton, position: CGRect(origin: CGPoint(x: 0.0, y: 0.0), size: buttonSize).center)
+             transition.updatePosition(node: self.upButton, position: CGRect(origin: CGPoint(x: 0.0, y: upOffset), size: buttonSize).center)
++            transition.updatePosition(node: self.readingPlaceButton, position: CGRect(origin: CGPoint(x: 0.0, y: readingPlaceOffset), size: buttonSize).center)
+             transition.updatePosition(node: self.mentionsButton, position: CGRect(origin: CGPoint(x: 0.0, y: mentionsOffset), size: buttonSize).center)
+             transition.updatePosition(node: self.reactionsButton, position: CGRect(origin: CGPoint(x: 0.0, y: mentionsOffset + reactionsOffset), size: buttonSize).center)
+             transition.updatePosition(node: self.pollVotesButton, position: CGRect(origin: CGPoint(x: 0.0, y: mentionsOffset + reactionsOffset + pollVotesOffset), size: buttonSize).center)
+diff --git a/submodules/TelegramUI/Sources/ChatHistoryViewForLocation.swift b/submodules/TelegramUI/Sources/ChatHistoryViewForLocation.swift
+index 7fe0789a..89365ef3 100644
+--- a/submodules/TelegramUI/Sources/ChatHistoryViewForLocation.swift
++++ b/submodules/TelegramUI/Sources/ChatHistoryViewForLocation.swift
+@@ -6,6 +6,7 @@ import SwiftSignalKit
+ import Display
+ import AccountContext
+ import ChatInterfaceState
++import ReaderResume
+ 
+ func preloadedChatHistoryViewForLocation(_ location: ChatHistoryLocationInput, context: AccountContext, chatLocation: ChatLocation, subject: ChatControllerSubject?, chatLocationContextHolder: Atomic<ChatLocationContextHolder?>, fixedCombinedReadStates: MessageHistoryViewReadState?, tag: HistoryViewInputTag?, additionalData: [AdditionalMessageHistoryViewData], orderStatistics: MessageHistoryViewOrderStatistics = []) -> Signal<ChatHistoryViewUpdate, NoError> {
+     var isScheduled = false
+@@ -49,7 +50,8 @@ func chatHistoryViewForLocation(
+     appendMessagesFromTheSameGroup: Bool,
+     additionalData: [AdditionalMessageHistoryViewData],
+     orderStatistics: MessageHistoryViewOrderStatistics = [],
+-    useRootInterfaceStateForThread: Bool = false
++    useRootInterfaceStateForThread: Bool = false,
++    readingPlaceOpening: ChatReadingPlaceOpening? = nil
+ ) -> Signal<ChatHistoryViewUpdate, NoError> {
+     let account = context.account
+     if scheduled {
+@@ -132,8 +134,8 @@ func chatHistoryViewForLocation(
+                     isPossibleIntroLoaded = .single(true)
+                 }
+             
+-                return combineLatest(signal, isPossibleIntroLoaded)
+-                |> map { viewData, isPossibleIntroLoaded -> ChatHistoryViewUpdate in
++                return combineLatest(signal, isPossibleIntroLoaded, readingPlaceOpening?.place ?? .single(nil))
++                |> map { viewData, isPossibleIntroLoaded, readingPlace -> ChatHistoryViewUpdate in
+                     let (view, updateType, initialData) = viewData
+                     var effectiveIsAddedToChatList = view.isAddedToChatList
+                     
+@@ -233,6 +235,13 @@ func chatHistoryViewForLocation(
+                             }
+                         }
+                         
++                        // The chat was left in the middle of a long post: it opens there, ahead of the unread messages and of
++                        // the stored offset, which is not kept for the newest message.
++                        if let readingPlaceOpening, let readingPlace, tag == nil, effectiveIsAddedToChatList, let entry = view.entries.first(where: { $0.index.id.namespace == Namespaces.Message.Cloud && $0.index.id.id == readingPlace.messageId }), let resolution = ReaderResumeText.resolve(readingPlace, in: entry.message.text) {
++                            scrollPosition = .index(subject: MessageHistoryScrollToSubject(index: .message(entry.index), quote: nil), position: readingPlaceOpening.position(entry.index.id), directionHint: .Down, animated: false, highlight: false, displayLink: false, setupReply: false)
++                            readingPlaceOpening.opened(entry.message, resolution)
++                        }
++                        
+                         preloaded = true
+                         return .HistoryView(view: view, type: .Initial(fadeIn: fadeIn), scrollPosition: scrollPosition, flashIndicators: false, originalScrollPosition: nil, initialData: ChatHistoryCombinedInitialData(initialData: initialData, buttonKeyboardMessage: view.topTaggedMessages.first, cachedData: cachedData, cachedDataMessages: cachedDataMessages, readStateData: readStateData), id: location.id)
+                     }
+diff --git a/submodules/TelegramUI/Sources/ChatReadingPlaceTracker.swift b/submodules/TelegramUI/Sources/ChatReadingPlaceTracker.swift
+new file mode 100644
+index 00000000..dddbb884
+--- /dev/null
++++ b/submodules/TelegramUI/Sources/ChatReadingPlaceTracker.swift
+@@ -0,0 +1,408 @@
++import Foundation
++import UIKit
++import SwiftSignalKit
++import Display
++import TelegramCore
++import TelegramUIPreferences
++import AccountContext
++import ChatControllerInteraction
++import ChatMessageBubbleItemNode
++import ChatMessageTextBubbleContentNode
++import ReaderResume
++
++/// A channel's `ReaderResumeState` as it is stored on the device, in the item cache.
++private struct StoredReadingPlaces: Codable, Equatable {
++    struct Place: Codable, Equatable {
++        var messageId: Int32
++        var paragraph: String
++        var offset: Int32
++        var textLength: Int32
++        var date: Int32
++        var opensHere: Bool
++    }
++    
++    var places: [Place]
++    
++    init(_ state: ReaderResumeState) {
++        self.places = state.places.map { place in
++            return Place(messageId: place.messageId, paragraph: place.paragraph, offset: Int32(clamping: place.offset), textLength: Int32(clamping: place.textLength), date: place.date, opensHere: place.opensHere)
++        }
++    }
++    
++    var state: ReaderResumeState {
++        return ReaderResumeState(places: self.places.map { place in
++            return ReaderResumePlace(messageId: place.messageId, paragraph: place.paragraph, offset: Int(place.offset), textLength: Int(place.textLength), date: place.date, opensHere: place.opensHere)
++        })
++    }
++    
++    static func key(peerId: EnginePeer.Id) -> EngineDataBuffer {
++        let key = EngineDataBuffer(length: 8)
++        key.setInt64(0, value: peerId.toInt64())
++        return key
++    }
++}
++
++/// How `chatHistoryViewForLocation` opens a chat at the place where a long post was left.
++struct ChatReadingPlaceOpening {
++    /// The place to open at, once it is loaded.
++    let place: Signal<ReaderResumePlace?, NoError>
++    let position: (EngineMessage.Id) -> ListViewScrollPosition
++    let opened: (EngineRawMessage, ReaderResumeText.Resolution) -> Void
++}
++
++struct ChatReadingPlaceStatus: Equatable {
++    struct Opened: Equatable {
++        var messageId: EngineMessage.Id
++        var percent: Int
++        /// The paragraph was not found: the post has been edited since.
++        var isEdited: Bool
++    }
++    
++    /// The place is off screen: the button that returns to it is shown.
++    var displaysReturn: Bool = false
++    /// The chat has just opened at the place.
++    var opened: Opened?
++}
++
++/// Remembers where reading stopped in a channel's long posts and shows it on them.
++final class ChatReadingPlaceTracker {
++    private let context: AccountContext
++    private let peerId: EnginePeer.Id
++    private let controllerInteraction: ChatControllerInteraction
++    /// False when the chat is opened for something else in it, a notification's message: the place is only shown there.
++    private let opensAtPlace: Bool
++    weak var historyNode: ChatHistoryListNodeImpl?
++    /// How far the "Bookmark" panel goes down over the list's visible area.
++    var panelOverlap: CGFloat = 0.0
++    
++    private let storedState = Promise<ReaderResumeState>()
++    private var storedStateDisposable: Disposable?
++    private var openedTimer: SwiftSignalKit.Timer?
++    
++    /// Nil until loaded.
++    private var state: ReaderResumeState?
++    private var savedState: ReaderResumeState?
++    private var session = ReaderResumeSession()
++    /// The places as they were when the finger last touched the list.
++    private var placesBeforeScroll: ReaderResumeState?
++    /// The post opened at its place or read during this visit: its place can be returned to with the post off screen.
++    private var activeMessageId: Int32?
++    /// The list is on its way back to the place: the button that started it stays hidden.
++    private var isReturning = false
++    
++    private(set) var status = ChatReadingPlaceStatus() {
++        didSet {
++            if self.status != oldValue {
++                self.statusUpdated?(self.status)
++            }
++        }
++    }
++    var statusUpdated: ((ChatReadingPlaceStatus) -> Void)?
++    
++    init(context: AccountContext, peerId: EnginePeer.Id, controllerInteraction: ChatControllerInteraction, opensAtPlace: Bool) {
++        self.context = context
++        self.peerId = peerId
++        self.controllerInteraction = controllerInteraction
++        self.opensAtPlace = opensAtPlace
++        
++        self.storedState.set(context.engine.data.get(TelegramEngine.EngineData.Item.ItemCache.Item(collectionId: ApplicationSpecificItemCacheCollectionId.readerResumeState, id: StoredReadingPlaces.key(peerId: peerId)))
++        |> map { entry -> ReaderResumeState in
++            return entry?.get(StoredReadingPlaces.self)?.state ?? ReaderResumeState()
++        })
++        self.storedStateDisposable = (self.storedState.get()
++        |> take(1)
++        |> deliverOnMainQueue).startStrict(next: { [weak self] state in
++            guard let self else {
++                return
++            }
++            self.state = state
++            self.savedState = state
++            if !self.opensAtPlace {
++                self.activeMessageId = state.openingPlace?.messageId
++            }
++            self.publish(transition: .immediate, finishedMessageId: nil)
++            self.updateDisplaysReturn()
++        })
++    }
++    
++    deinit {
++        self.storedStateDisposable?.dispose()
++        self.openedTimer?.invalidate()
++    }
++    
++    private func fullId(_ messageId: Int32) -> EngineMessage.Id {
++        return EngineMessage.Id(peerId: self.peerId, namespace: Namespaces.Message.Cloud, id: messageId)
++    }
++    
++    // MARK: Opening
++    
++    var opening: ChatReadingPlaceOpening? {
++        if !self.opensAtPlace {
++            return nil
++        }
++        return ChatReadingPlaceOpening(
++            place: self.storedState.get()
++            |> take(1)
++            |> map { $0.openingPlace },
++            position: { [weak self] messageId in
++                return self?.scrollPosition(messageId: messageId, isOpening: true) ?? .center(.top)
++            },
++            opened: { [weak self] message, resolution in
++                Queue.mainQueue().async {
++                    self?.opened(message: message, resolution: resolution)
++                }
++            }
++        )
++    }
++    
++    private func opened(message: EngineRawMessage, resolution: ReaderResumeText.Resolution) {
++        guard var state = self.state else {
++            return
++        }
++        let place = ReaderResumePlace(messageId: message.id.id, text: message.text, paragraphRange: resolution.range, date: message.timestamp, opensHere: true)
++        state.set(place)
++        self.state = state
++        self.activeMessageId = message.id.id
++        self.publish(transition: .immediate, finishedMessageId: nil)
++        
++        self.status.opened = ChatReadingPlaceStatus.Opened(messageId: message.id, percent: Int((place.progress * 100.0).rounded()), isEdited: !resolution.isExact)
++        self.openedTimer?.invalidate()
++        self.openedTimer = SwiftSignalKit.Timer(timeout: 5.0, repeat: false, completion: { [weak self] in
++            self?.status.opened = nil
++        }, queue: .mainQueue())
++        self.openedTimer?.start()
++    }
++    
++    /// Puts the place's paragraph at the reading line. Read again whenever the list lays the post out.
++    private func scrollPosition(messageId: EngineMessage.Id, isOpening: Bool = false) -> ListViewScrollPosition {
++        return .center(.custom({ [weak self] itemNode in
++            // The list puts the returned point of the post at the middle of the visible area.
++            guard let self, let itemNode = itemNode as? ChatMessageBubbleItemNode, let visibleArea = self.historyNode?.readingVisibleArea, let text = itemNode.readingText(minHeight: 1.0), let place = self.controllerInteraction.readingPlaces[messageId], let paragraph = self.paragraph(of: place, in: text) else {
++                return 0.0
++            }
++            let visibleHeight = visibleArea.top - visibleArea.bottom
++            var y = paragraph.minY + (0.5 - ReaderResumeSession.readingLine) * visibleHeight
++            if isOpening {
++                let panelMaxY = paragraph.minY - ReaderResumeSession.readingLine * visibleHeight + self.panelOverlap
++                y += CGFloat(ReaderResumeLine.shift(clearing: Double(panelMaxY), lines: text.lines, limit: Double(paragraph.minY)))
++            }
++            return y
++        }))
++    }
++    
++    // MARK: Reading
++    
++    private func paragraph(of place: ReaderResumePlace, in text: ChatMessageReadingText) -> ChatMessageReadingText.Paragraph? {
++        guard let resolution = ReaderResumeText.resolve(place, in: text.string) else {
++            return nil
++        }
++        return text.paragraphs.last(where: { $0.range.location <= resolution.range.location }) ?? text.paragraphs.first
++    }
++    
++    /// `y` of the visible area in the coordinates of the item node with this frame: the list is rotated, its rows are not.
++    private static func itemY(_ y: CGFloat, itemNode: ListViewItemNode, frame: CGRect) -> CGFloat {
++        return frame.maxY - itemNode.insets.top - y
++    }
++    
++    private static func isBroadcastPost(_ message: EngineRawMessage, peerId: EnginePeer.Id) -> Bool {
++        guard message.id.peerId == peerId, message.id.namespace == Namespaces.Message.Cloud, let channel = message.peers[peerId] as? TelegramChannel, case .broadcast = channel.info else {
++            return false
++        }
++        return true
++    }
++    
++    /// A finger has touched the list.
++    func beginScroll() {
++        self.session.beginScroll()
++        self.placesBeforeScroll = self.state
++    }
++    
++    func historyScrolled(isInteractive: Bool) {
++        if isInteractive {
++            // Scrolling on from the place: nothing to say about it any more.
++            self.status.opened = nil
++            self.isReturning = false
++            self.updatePlaces()
++        }
++        self.updateDisplaysReturn()
++    }
++    
++    private func updatePlaces() {
++        guard var state = self.state, let historyNode = self.historyNode, let visibleArea = historyNode.readingVisibleArea else {
++            return
++        }
++        let visibleHeight = visibleArea.top - visibleArea.bottom
++        if visibleHeight <= 0.0 {
++            return
++        }
++        let readingLineY = visibleArea.top - visibleHeight * ReaderResumeSession.readingLine
++        
++        var isUpdated = false
++        var finishedMessageId: EngineMessage.Id?
++        historyNode.forEachVisibleMessageItemNode { itemNode in
++            guard let itemNode = itemNode as? ChatMessageBubbleItemNode, let item = itemNode.item, let frame = historyNode.itemNodeFrame(itemNode) else {
++                return
++            }
++            guard let text = itemNode.readingText(minHeight: visibleHeight * ReaderResumeSession.minHeightFactor), let firstParagraph = text.paragraphs.first, let lastParagraph = text.paragraphs.last else {
++                return
++            }
++            guard let message = item.content.first(where: { $0.0.id == text.messageId })?.0, ChatReadingPlaceTracker.isBroadcastPost(message, peerId: self.peerId) else {
++                return
++            }
++            
++            // A paragraph brought exactly to the line by a return is the one being read.
++            let lineY = ChatReadingPlaceTracker.itemY(readingLineY, itemNode: itemNode, frame: frame) + 2.0
++            let observation: ReaderResumeObservation
++            if ChatReadingPlaceTracker.itemY(visibleArea.bottom, itemNode: itemNode, frame: frame) >= lastParagraph.maxY {
++                observation = .end
++            } else if let paragraph = text.paragraphs.last(where: { $0.minY <= lineY }), paragraph.range.location != firstParagraph.range.location {
++                observation = .reading(offset: paragraph.range.location)
++            } else {
++                observation = .beginning
++            }
++            
++            let place = state.place(messageId: text.messageId.id)
++            var sessionPlace: ReaderResumeSession.Place?
++            if let place, let offset = ReaderResumeText.resolve(place, in: text.string)?.range.location, let paragraph = self.paragraph(of: place, in: text) {
++                sessionPlace = ReaderResumeSession.Place(offset: offset, end: Double(paragraph.maxY / visibleHeight))
++            }
++            switch self.session.change(messageId: text.messageId.id, place: sessionPlace, position: Double(lineY / visibleHeight), observation: observation) {
++            case .keep:
++                break
++            case .move:
++                guard case let .reading(offset) = observation, let paragraph = text.paragraphs.first(where: { $0.range.location == offset }) else {
++                    break
++                }
++                let updatedPlace = ReaderResumePlace(messageId: text.messageId.id, text: text.string, paragraphRange: paragraph.range, date: message.timestamp, opensHere: false)
++                // A translation's paragraphs are not the post's.
++                if ReaderResumeText.locate(updatedPlace, in: message.text) != nil {
++                    state.set(updatedPlace)
++                    self.activeMessageId = text.messageId.id
++                    isUpdated = true
++                }
++            case .restore:
++                if let previousPlace = self.placesBeforeScroll?.place(messageId: text.messageId.id), previousPlace != place {
++                    state.set(previousPlace)
++                    isUpdated = true
++                }
++            case .finish, .clear:
++                state.remove(messageId: text.messageId.id)
++                if case .end = observation {
++                    finishedMessageId = text.messageId
++                }
++                isUpdated = true
++            }
++        }
++        if isUpdated {
++            self.state = state
++            self.publish(transition: .animated(duration: 0.35, curve: .easeInOut), finishedMessageId: finishedMessageId)
++        }
++    }
++    
++    private func updateDisplaysReturn() {
++        let isOffScreen = self.placeOffScreen() != nil
++        if !isOffScreen {
++            self.isReturning = false
++        }
++        self.status.displaysReturn = isOffScreen && !self.isReturning
++    }
++    
++    /// The place a return leads to: of a long post on screen, or of the one read during this visit. Nil while its
++    /// paragraph is on screen.
++    private func placeOffScreen() -> ReaderResumePlace? {
++        guard let state = self.state, !state.places.isEmpty, let historyNode = self.historyNode, let visibleArea = historyNode.readingVisibleArea else {
++            return nil
++        }
++        var result: ReaderResumePlace?
++        var isOnScreen = false
++        historyNode.forEachVisibleMessageItemNode { itemNode in
++            guard let itemNode = itemNode as? ChatMessageBubbleItemNode, let item = itemNode.item, let place = item.content.lazy.compactMap({ state.place(messageId: $0.0.id.id) }).first, let frame = historyNode.itemNodeFrame(itemNode), let text = itemNode.readingText(minHeight: 1.0), let paragraph = self.paragraph(of: place, in: text) else {
++                return
++            }
++            let top = ChatReadingPlaceTracker.itemY(visibleArea.top, itemNode: itemNode, frame: frame)
++            let bottom = ChatReadingPlaceTracker.itemY(visibleArea.bottom, itemNode: itemNode, frame: frame)
++            if paragraph.maxY > top && paragraph.firstLineY < bottom {
++                isOnScreen = true
++            } else {
++                result = place
++            }
++        }
++        if isOnScreen {
++            return nil
++        }
++        if let result {
++            return result
++        }
++        return self.activeMessageId.flatMap { state.place(messageId: $0) }
++    }
++    
++    // MARK: Actions
++    
++    func returnToPlace() {
++        guard let place = self.placeOffScreen() else {
++            return
++        }
++        let id = self.fullId(place.messageId)
++        self.isReturning = true
++        self.status.displaysReturn = false
++        self.historyNode?.scrollToReadingPlace(EngineMessage.Index(id: id, timestamp: place.date), position: self.scrollPosition(messageId: id))
++    }
++    
++    func startOver() {
++        guard let opened = self.status.opened, var state = self.state, let place = state.place(messageId: opened.messageId.id) else {
++            return
++        }
++        state.remove(messageId: place.messageId)
++        self.state = state
++        self.activeMessageId = nil
++        self.status = ChatReadingPlaceStatus()
++        self.publish(transition: .animated(duration: 0.35, curve: .easeInOut), finishedMessageId: nil)
++        // The top of the rotated list's row: the start of the post.
++        self.historyNode?.scrollToReadingPlace(EngineMessage.Index(id: opened.messageId, timestamp: place.date), position: .bottom(0.0))
++        self.save()
++    }
++    
++    // MARK: Storage
++    
++    /// The scroll has stopped, or the chat is being left: the post on screen now is the one to open next time.
++    func save() {
++        guard var state = self.state else {
++            return
++        }
++        var openingMessageId: Int32?
++        self.historyNode?.forEachVisibleMessageItemNode { itemNode in
++            if openingMessageId == nil, let item = itemNode.item {
++                openingMessageId = item.content.lazy.compactMap({ state.place(messageId: $0.0.id.id) }).first?.messageId
++            }
++        }
++        state.setOpening(messageId: openingMessageId)
++        self.state = state
++        
++        guard self.savedState != state else {
++            return
++        }
++        self.savedState = state
++        let key = StoredReadingPlaces.key(peerId: self.peerId)
++        if state.places.isEmpty {
++            let _ = self.context.engine.itemCache.remove(collectionId: ApplicationSpecificItemCacheCollectionId.readerResumeState, id: key).startStandalone()
++        } else {
++            let _ = self.context.engine.itemCache.put(collectionId: ApplicationSpecificItemCacheCollectionId.readerResumeState, id: key, item: StoredReadingPlaces(state)).startStandalone()
++        }
++    }
++    
++    private func publish(transition: ContainedViewLayoutTransition, finishedMessageId: EngineMessage.Id?) {
++        guard let state = self.state else {
++            return
++        }
++        var readingPlaces: [EngineMessage.Id: ReaderResumePlace] = [:]
++        for place in state.places {
++            readingPlaces[self.fullId(place.messageId)] = place
++        }
++        self.controllerInteraction.readingPlaces = readingPlaces
++        self.historyNode?.forEachItemNode { itemNode in
++            if let itemNode = itemNode as? ChatMessageBubbleItemNode, let item = itemNode.item {
++                itemNode.updateReadingPlace(transition: transition, isFinished: item.content.contains(where: { $0.0.id == finishedMessageId }))
++            }
++        }
++    }
++}
+diff --git a/submodules/TelegramUI/Sources/NavigateToChatController.swift b/submodules/TelegramUI/Sources/NavigateToChatController.swift
+index 3d98946a..6c162eb4 100644
+--- a/submodules/TelegramUI/Sources/NavigateToChatController.swift
++++ b/submodules/TelegramUI/Sources/NavigateToChatController.swift
+@@ -22,6 +22,11 @@ import ChatMessageNotificationItem
+ import FaceScanScreen
+ 
+ public func navigateToChatControllerImpl(_ params: NavigateToChatControllerParams) {
++    navigateToChatControllerImpl(params, opensAtReadingPlace: true)
++}
++
++/// `opensAtReadingPlace` is false for a notification's chat: it opens at the new messages, not where a long post was left.
++func navigateToChatControllerImpl(_ params: NavigateToChatControllerParams, opensAtReadingPlace: Bool) {
+     if case let .peer(peer) = params.chatLocation {
+         let _ = params.context.engine.peers.ensurePeerIsLocallyAvailable(peer: peer).startStandalone()
+     }
+@@ -76,7 +81,7 @@ public func navigateToChatControllerImpl(_ params: NavigateToChatControllerParam
+     ).start(next: { viewForumAsMessages, requiresAgeVerification in
+         if requiresAgeVerification, let parentController = params.navigationController.viewControllers.last as? ViewController {
+             presentAgeVerification(context: params.context, parentController: parentController, completion: {
+-                navigateToChatControllerImpl(params.withSkipAgeVerification(true))
++                navigateToChatControllerImpl(params.withSkipAgeVerification(true), opensAtReadingPlace: opensAtReadingPlace)
+             })
+             return
+         }
+@@ -319,7 +324,7 @@ public func navigateToChatControllerImpl(_ params: NavigateToChatControllerParam
+                     }
+                 }
+             } else {
+-                controller = ChatControllerImpl(context: params.context, chatLocation: params.chatLocation.asChatLocation, chatLocationContextHolder: params.chatLocationContextHolder, subject: params.subject, botStart: params.botStart, attachBotStart: params.attachBotStart, botAppStart: params.botAppStart, peekData: params.peekData, chatListFilter: params.chatListFilter, chatNavigationStack: params.chatNavigationStack, customChatNavigationStack: params.customChatNavigationStack, showsUnreadChatsBackBadge: params.showsUnreadChatsBackBadge, initialTextInputState: params.updateTextInputState)
++                controller = ChatControllerImpl(context: params.context, chatLocation: params.chatLocation.asChatLocation, chatLocationContextHolder: params.chatLocationContextHolder, subject: params.subject, botStart: params.botStart, attachBotStart: params.attachBotStart, botAppStart: params.botAppStart, peekData: params.peekData, chatListFilter: params.chatListFilter, chatNavigationStack: params.chatNavigationStack, customChatNavigationStack: params.customChatNavigationStack, showsUnreadChatsBackBadge: params.showsUnreadChatsBackBadge, initialTextInputState: params.updateTextInputState, opensAtReadingPlace: opensAtReadingPlace)
+                 
+                 if let botAppStart = params.botAppStart, case let .peer(peer) = params.chatLocation {
+                     Queue.mainQueue().after(0.1) {
+diff --git a/submodules/TelegramUI/Sources/OfflineDemoSeed.swift b/submodules/TelegramUI/Sources/OfflineDemoSeed.swift
+new file mode 100644
+index 00000000..19a34f67
+--- /dev/null
++++ b/submodules/TelegramUI/Sources/OfflineDemoSeed.swift
+@@ -0,0 +1,184 @@
++import Foundation
++import UIKit
++import SwiftSignalKit
++import TelegramCore
++import AccountContext
++import TelegramNotices
++import DeviceAccess
++
++// The offline demo's account (`OfflineDemo`): fictional people and chats, and scripted events sent from the Mac while
++// recording: xcrun simctl spawn <device> notifyutil -p <event>. Every name and message is made up; no avatar is a photo.
++
++private enum OfflineDemoPeople {
++    static let me = OfflineDemo.Person(id: 7_000_001, firstName: "Alex", lastName: "Rivera")
++    static let anna = OfflineDemo.Person(id: 7_000_010, firstName: "Anna", lastName: "Kovač", isOnline: true)
++    static let max = OfflineDemo.Person(id: 7_000_011, firstName: "Max", lastName: "Ilyin")
++    static let sofia = OfflineDemo.Person(id: 7_000_012, firstName: "Sofia", lastName: "Marin")
++    static let dan = OfflineDemo.Person(id: 7_000_013, firstName: "Dan", lastName: "Kowalski")
++    static let mom = OfflineDemo.Person(id: 7_000_020, firstName: "Mom", lastName: nil)
++
++    static let designTeam = OfflineDemo.Group(id: 7_100_001, title: "Design Team", memberCount: 8)
++    static let family = OfflineDemo.Group(id: 7_100_010, title: "Family", memberCount: 5)
++
++    static let quietRoute = OfflineDemo.Channel(id: 7_200_001, title: "Quiet Route", memberCount: 4218)
++}
++
++/// The channel's long post. A line starting with "# " is a heading (bold).
++private func offlineDemoLongPost(paragraphs: [String]) -> (text: String, entities: [MessageTextEntity]) {
++    var text = ""
++    var entities: [MessageTextEntity] = []
++    for paragraph in paragraphs {
++        if !text.isEmpty {
++            text.append("\n\n")
++        }
++        let start = (text as NSString).length
++        if paragraph.hasPrefix("# ") {
++            text.append(String(paragraph.dropFirst(2)))
++            entities.append(MessageTextEntity(range: start ..< (text as NSString).length, type: .Bold))
++        } else {
++            text.append(paragraph)
++        }
++    }
++    return (text, entities)
++}
++
++private let offlineDemoPostParagraphs: [String] = [
++    "# A week along the coast without a map",
++    "I left the map at home on purpose. The plan was simple: keep the sea on the left, walk until lunch, ask for a bed before dark. Seven days, one backpack, no route.",
++    "# Day 1. The wrong bus",
++    "The bus I took went inland. By the time I noticed, there were vineyards outside and an old man asleep on my shoulder. The driver shrugged and pointed downhill: the sea is always downhill.",
++    "He was right. Two hours of dusty road, a dog that walked with me for half of it, and then the whole bay opened at once. I sat on a wall and ate everything I had packed for three days.",
++    "# Day 2. The lighthouse keeper",
++    "The lighthouse has been automatic since the eighties, but someone still paints it every spring. Her name is Marta, she is seventy-four, and she does it because nobody told her to stop.",
++    "She showed me the stairs, all 163 of them, and a notebook where she writes down every ship that waves back. Some years the notebook is almost empty. Last summer there were forty.",
++    "# Day 3. Rain",
++    "It rained from six in the morning. I stayed in a kitchen that belonged to people I had met the evening before, peeling potatoes and losing at cards to a nine-year-old.",
++    "There is a kind of silence that only exists in a house where everyone is waiting for the same rain to end. Nobody looks at the clock. The kettle does all the talking.",
++    "# Day 4. The path that wasn't there",
++    "Past the second cape the path simply ended. The sign said it continued, the cliff said otherwise. I went back, found a shepherd's track above the rocks and lost it twice.",
++    "What I learned: goats are bad guides. They know exactly where they are going, but it is never where you are going.",
++    "# Day 5. A town with one street",
++    "One street, one bakery, one bench. The bakery opens at five and closes when the bread is gone, usually before eight. I was there at seven fifty and got the last loaf, still warm.",
++    "On the bench I met a retired cartographer. I told him about my trip without a map. He laughed for a long time and then drew me one on the bread bag.",
++    "# Day 6. Swimming to the island",
++    "The island is closer than it looks in the morning and much farther than it looks at noon. I swam with two locals who do it every day and talk the whole way across.",
++    "On the far side there is a flat stone, warm as a stove, where everyone lies down without a word. We stayed until our shadows reached the water.",
++    "# Day 7. The last hill",
++    "From the last hill I could see all of it: the lighthouse, the cape, the town with one street. Seven days fit between my thumb and little finger.",
++    "I still have the bread bag. The map on it is wrong in two places, and I would not change a line.",
++]
++
++private func offlineDemoPost(edit: String? = nil) -> (text: String, entities: [MessageTextEntity]) {
++    var paragraphs = offlineDemoPostParagraphs
++    switch edit {
++    case "small":
++        // A paragraph added near the top and a word changed elsewhere: the place moves, its paragraph stays.
++        paragraphs.insert("Update: many of you asked what I packed. A jacket, a notebook, two shirts and far too much cheese. The full list is in the comments, with weights.", at: 2)
++    case "large":
++        // The middle of the post rewritten: whatever paragraph was being read there is gone.
++        for index in 5 ..< 18 where !paragraphs[index].hasPrefix("# ") {
++            paragraphs[index] = "Rewritten for the magazine version, part \(index): shorter, with the names of the people changed and the order of the days kept as it was in the notebook."
++        }
++    default:
++        break
++    }
++    return offlineDemoLongPost(paragraphs: paragraphs)
++}
++
++func offlineDemoSeed() -> OfflineDemo.Seed {
++    typealias P = OfflineDemoPeople
++    let minute: Int32 = 60
++    let post = offlineDemoPost()
++    return OfflineDemo.Seed(
++        me: P.me,
++        people: [P.anna, P.max, P.sofia, P.dan, P.mom],
++        contacts: [P.anna.peerId, P.max.peerId, P.sofia.peerId, P.dan.peerId, P.mom.peerId],
++        groups: [P.designTeam, P.family],
++        channels: [P.quietRoute],
++        chats: [
++            OfflineDemo.SeedChat(peerId: P.quietRoute.peerId, messages: [
++                OfflineDemo.SeedMessage(authorId: P.quietRoute.peerId, text: "Leaving tomorrow. No map this time, wish me luck.", secondsAgo: 9 * 1440 * minute, views: 3104),
++                OfflineDemo.SeedMessage(authorId: P.quietRoute.peerId, text: "Back home. Feet hurt, notebook is full. Give me a day to type it up.", secondsAgo: 1500 * minute, views: 2870),
++                OfflineDemo.SeedMessage(authorId: P.quietRoute.peerId, text: post.text, secondsAgo: 2 * minute, entities: post.entities, views: 986)
++            ], unreadCount: 1),
++            OfflineDemo.SeedChat(peerId: P.anna.peerId, messages: [
++                OfflineDemo.SeedMessage(authorId: P.anna.peerId, text: "Hi! Are you around?", secondsAgo: 4 * minute)
++            ], unreadCount: 0),
++            OfflineDemo.SeedChat(peerId: P.designTeam.peerId, messages: [
++                OfflineDemo.SeedMessage(authorId: P.sofia.peerId, text: "Standup moved to 11", secondsAgo: 95 * minute),
++                OfflineDemo.SeedMessage(authorId: P.dan.peerId, text: "Exported the icons to the shared folder", secondsAgo: 38 * minute)
++            ], unreadCount: 0),
++            OfflineDemo.SeedChat(peerId: P.max.peerId, messages: [
++                OfflineDemo.SeedMessage(authorId: P.max.peerId, text: "Lunch tomorrow?", secondsAgo: 130 * minute),
++                OfflineDemo.SeedMessage(authorId: P.max.peerId, text: "Sure!", secondsAgo: 120 * minute, isIncoming: false)
++            ], unreadCount: 0),
++            OfflineDemo.SeedChat(peerId: P.mom.peerId, messages: [
++                OfflineDemo.SeedMessage(authorId: P.mom.peerId, text: "Call me when you're free", secondsAgo: 190 * minute)
++            ], unreadCount: 0),
++            OfflineDemo.SeedChat(peerId: P.family.peerId, messages: [
++                OfflineDemo.SeedMessage(authorId: P.mom.peerId, text: "Photos from Sunday are in the album", secondsAgo: 260 * minute)
++            ], unreadCount: 0)
++        ],
++        folders: [],
++        startDate: Date()
++    )
++}
++
++/// The demo's running part, once the seeded account is open.
++final class OfflineDemoController {
++    private static var current: OfflineDemoController?
++
++    private let context: AccountContext
++
++    private static let events = ["offlinedemo.msg.anna", "offlinedemo.channel.new", "offlinedemo.channel.banner", "offlinedemo.channel.edit.small", "offlinedemo.channel.edit.large"]
++
++    static func start(context: AccountContext) {
++        if self.current != nil {
++            return
++        }
++        self.current = OfflineDemoController(context: context)
++    }
++
++    private init(context: AccountContext) {
++        self.context = context
++
++        // The demo account never asks for contacts or notifications access, so the Contacts and Settings tabs would
++        // show their "!" permission warnings. Mark both as dismissed, as tapping them away in the real app does.
++        let now = Int32(Date().timeIntervalSince1970)
++        ApplicationSpecificNotice.setPermissionWarning(accountManager: context.sharedContext.accountManager, permission: .contacts, value: now)
++        ApplicationSpecificNotice.setPermissionWarning(accountManager: context.sharedContext.accountManager, permission: .notifications, value: now)
++        // The one-time tips of a chat, as already seen.
++        let _ = ApplicationSpecificNotice.incrementChatMediaMediaRecordingTips(accountManager: context.sharedContext.accountManager, count: 10).startStandalone()
++        let _ = ApplicationSpecificNotice.incrementChatMessageOptionsTip(accountManager: context.sharedContext.accountManager, count: 10).startStandalone()
++        let _ = ApplicationSpecificNotice.incrementChatTextSelectionTips(accountManager: context.sharedContext.accountManager, count: 10).startStandalone()
++        let _ = ApplicationSpecificNotice.incrementChatReplyOptionsTip(accountManager: context.sharedContext.accountManager, count: 10).startStandalone()
++
++        let center = CFNotificationCenterGetDarwinNotifyCenter()
++        for name in OfflineDemoController.events {
++            CFNotificationCenterAddObserver(center, nil, { _, _, name, _, _ in
++                guard let value = name?.rawValue as String? else {
++                    return
++                }
++                DispatchQueue.main.async {
++                    OfflineDemoController.current?.handle(event: value)
++                }
++            }, name as CFString, nil, .deliverImmediately)
++        }
++    }
++
++    private func handle(event: String) {
++        typealias P = OfflineDemoPeople
++        switch event {
++        case "offlinedemo.msg.anna":
++            let _ = OfflineDemo.deliverIncoming(account: self.context.account, chatId: P.anna.peerId, authorId: P.anna.peerId, text: "What time is the call?", date: Date()).startStandalone()
++        case "offlinedemo.channel.new", "offlinedemo.channel.banner":
++            // The second one also shows the in-app notification.
++            let _ = OfflineDemo.deliverIncoming(account: self.context.account, chatId: P.quietRoute.peerId, authorId: P.quietRoute.peerId, text: "The photos from the trip are finally developed. Posting them on Friday.", date: Date(), views: 41, notifies: event.hasSuffix("banner")).startStandalone()
++        case "offlinedemo.channel.edit.small", "offlinedemo.channel.edit.large":
++            let post = offlineDemoPost(edit: event.hasSuffix("small") ? "small" : "large")
++            let _ = OfflineDemo.editMessage(account: self.context.account, id: EngineMessage.Id(peerId: P.quietRoute.peerId, namespace: Namespaces.Message.Cloud, id: 3), text: post.text, entities: post.entities, date: Date()).startStandalone()
++        default:
++            break
++        }
++    }
++}
+diff --git a/submodules/TelegramUIPreferences/Sources/PostboxKeys.swift b/submodules/TelegramUIPreferences/Sources/PostboxKeys.swift
+index fc967109..29db5216 100644
+--- a/submodules/TelegramUIPreferences/Sources/PostboxKeys.swift
++++ b/submodules/TelegramUIPreferences/Sources/PostboxKeys.swift
+@@ -131,6 +131,7 @@ private enum ApplicationSpecificItemCacheCollectionIdValues: Int8 {
+     case shareWithPeersState = 13
+     case webAppPermissionsState = 14
+     case richTextArticleDrafts = 15
++    case readerResumeState = 16
+ }
+ 
+ public struct ApplicationSpecificItemCacheCollectionId {
+@@ -147,6 +148,8 @@ public struct ApplicationSpecificItemCacheCollectionId {
+     public static let shareWithPeersState = applicationSpecificItemCacheCollectionId(ApplicationSpecificItemCacheCollectionIdValues.shareWithPeersState.rawValue)
+     public static let webAppPermissionsState = applicationSpecificItemCacheCollectionId(ApplicationSpecificItemCacheCollectionIdValues.webAppPermissionsState.rawValue)
+     public static let richTextArticleDrafts = applicationSpecificItemCacheCollectionId(ApplicationSpecificItemCacheCollectionIdValues.richTextArticleDrafts.rawValue)
++    /// Where reading stopped in a channel's long posts (ReaderResume), by channel.
++    public static let readerResumeState = applicationSpecificItemCacheCollectionId(ApplicationSpecificItemCacheCollectionIdValues.readerResumeState.rawValue)
+ }
+ 
+ private enum ApplicationSpecificOrderedItemListCollectionIdValues: Int32 {
