@@ -6,6 +6,8 @@ channel has posted something new since.
 
 Demo video: [`demo-small.mp4`](demo-small.mp4) (15 s, loops).
 
+https://github.com/user-attachments/assets/9d0f2b2a-0fbe-4c35-83bb-b47088373455
+
 | | | |
 |---|---|---|
 | ![The strip on the edge of a long post, filled down to the mark](screenshots/1-the-strip-fills.png) | ![The channel opens at the same paragraph, with the Bookmark bar](screenshots/2-opens-where-you-stopped.png) | ![Scrolled away: the button with a blue dot returns to the place](screenshots/3-return-to-your-place.png) |
