@@ -27,10 +27,22 @@ https://github.com/user-attachments/assets/9d0f2b2a-0fbe-4c35-83bb-b47088373455
 ## The rules
 
 - The place is the furthest one you have *read*. Jumping to the newest post, or a single fling of more than one and a
-  half screens, does not move it. Read on for a screen from where you landed, and the place moves there.
+  half screens, does not move it. Read on for a screen from where you landed, or from where you scrolled back up to, and
+  the place moves there. Scroll back to the place itself, and it follows you at once.
+- The first scroll through a new post sets the place wherever it stops.
 - A post is finished when you read on to its end. A single scroll of more than a screen that comes to the end skips lines,
-  so it keeps the place.
-- Reading back up after the end sets a new place; going back to the beginning clears it.
+  so it keeps the place. So does coming back up to less than a screen before the end, and reading only
+  that, unless the place itself is less than a screen above.
+- Going back up after the end sets a new place, and going back to the beginning clears it. Until you read on from the new
+  place, coming back to the end just finishes the post again.
+- The channel opens at the place if the post was on screen when you left it, and the channel is in your chat list.
+  Otherwise it opens as usual, and the strip is still on the post.
+- If there are new posts and more than about 40 others between them and the place, the channel opens at the new ones, and
+  the button with a blue dot leads back to the place during that visit. The strip stays on the post.
+- While Telegram shows a summary instead of the post, the strip is hidden. The place waits for the full text.
+- If a post becomes shorter than one and a half screens, its place stays until you read to the end. If all of it fits on
+  the screen, the place goes away with the next scroll or when you leave.
+- If the channel deletes the post, its place and the return button go away.
 - The place is remembered by its paragraph's text, so it is found again after the author edits the post. If the paragraph
   itself was rewritten, the post opens about where it was and the bar says that the post was edited.
 - A paragraph of more than 600 characters has places inside it, at its sentences.
@@ -38,7 +50,7 @@ https://github.com/user-attachments/assets/9d0f2b2a-0fbe-4c35-83bb-b47088373455
 
 ## How it works
 
-- **`submodules/ReaderResume`**. The rules above, as a small module that needs only Foundation, with 23 unit tests.
+- **`submodules/ReaderResume`**. The rules above, as a small module that needs only Foundation, with 32 unit tests.
 - **`ChatReadingPlaceTracker.swift`** (`TelegramUI`). Follows the scroll, opens the chat at the place, returns to it, and
   stores places in the app's local item cache.
 - **`ChatMessageReadingPlace.swift`**. The strip and the mark, drawn in the bubble's own margin: the text does not move.
@@ -96,6 +108,11 @@ xcrun simctl spawn "$UDID" notifyutil -p offlinedemo.channel.new         # a new
 xcrun simctl spawn "$UDID" notifyutil -p offlinedemo.channel.banner      # a new post with a notification
 xcrun simctl spawn "$UDID" notifyutil -p offlinedemo.channel.edit.small  # a paragraph added above
 xcrun simctl spawn "$UDID" notifyutil -p offlinedemo.channel.edit.large  # the middle rewritten
+xcrun simctl spawn "$UDID" notifyutil -p offlinedemo.channel.edit.short  # cut to less than one and a half screens
+xcrun simctl spawn "$UDID" notifyutil -p offlinedemo.channel.edit.tiny   # cut to less than a screen
+xcrun simctl spawn "$UDID" notifyutil -p offlinedemo.channel.delete      # the post deleted
+xcrun simctl spawn "$UDID" notifyutil -p offlinedemo.channel.summary     # the post gets a summary and its button
+xcrun simctl spawn "$UDID" notifyutil -p offlinedemo.channel.many        # 60 short posts
 ```
 
 ### Demo-only code
@@ -111,11 +128,13 @@ It runs only with `--reader-resume-demo`. The feature does not need it, and it c
 
 Checked in the simulator with the demo account: the whole path of the video, fast scrolling, jumping to the newest post
 and a fling to the end, an in-app notification, reading to the end, Start Over, both edits by the author, a restart, the
-dark theme and the long-press menu. The 23 tests of the rules pass; they were run on their own, not as part of
+dark theme and the long-press menu. The 32 tests of the rules pass; they were run on their own, not as part of
 Telegram's full test suite.
 
-The last change, the one-screen limit for a scroll that comes to the end, is covered by the tests only. The full app was
-last built and run in the simulator just before it.
+The last changes were checked there too: scrolling back up by hand after a fling to the end and reading on to it, a look
+at the last lines and back in short scrolls, a summary shown and closed, leaving with the summary open, a place 60 posts
+above a new one, a post cut short by its author and a deleted post. The film and the stills are from the build before
+these changes; what they show works the same.
 
 Not checked:
 
@@ -124,7 +143,7 @@ Not checked:
 - a real account, and a channel with a long history;
 - opening a post from search, by a link or from the pinned messages;
 - large text, quotes and code inside a post, a post with a picture, text selection;
-- iPad and other screen sizes.
+- rotating the screen, iPad and other screen sizes.
 
 Limits:
 
